@@ -1,0 +1,44 @@
+[package]
+name = "pdftrans"
+version = "1.1.4"
+edition = "2021"
+description = "Fast, lightweight, layout-preserving PDF translator in Rust (offline ONNX, free cloud, and LLM engines)"
+license = "MIT"
+
+[dependencies]
+aho-corasick = "1.1"
+anyhow = "1.0"
+blake3 = "1.5"
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.0"
+indicatif = "0.17"
+libc = "0.2"
+lopdf = "0.39"
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "load-dynamic"] }
+pdfium-render = "0.8"
+rayon = "1.10"
+regex = "1.11"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+subsetter = "0.2"
+tar = "0.4"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+toml = "0.8"
+ttf-parser = "0.25"
+ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs", "proxy-from-env", "gzip"] }
+
+# Fast parallel ThinLTO + mold linking: dramatically faster builds with full -O3 runtime speed
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = "symbols"
+
+# Optional maximum-size-reduction distribution profile: `cargo build --profile dist`
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
