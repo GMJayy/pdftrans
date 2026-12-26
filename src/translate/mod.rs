@@ -193,6 +193,11 @@ pub fn normalize_input_text(text: &str) -> String {
         .replace('\u{201d}', "\"")
         .replace('\u{2026}', "...")
         .replace('\u{00a0}', " ")
+        .replace('\u{fb00}', "ff")
+        .replace('\u{fb01}', "fi")
+        .replace('\u{fb02}', "fl")
+        .replace('\u{fb03}', "ffi")
+        .replace('\u{fb04}', "ffl")
 }
 
 /// Splits a paragraph into manageable sentences so NMT stays fast and accurate.
@@ -239,6 +244,15 @@ pub fn split_sentences(text: &str) -> Vec<String> {
 
 /// Translates a masked block with SQLite caching (using normalized key + glossary signature)
 /// and O(N) Aho-Corasick glossary preservation.
+fn split_leading_bullet(s: &str) -> (&str, &str) {
+    for prefix in ["• ", "▪ ", "▸ ", "○ ", "◆ ", "❖ "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return (prefix, rest);
+        }
+    }
+    ("", s)
+}
+
 pub fn translate_with_cache(
     translator: &dyn Translator,
     cache: Option<&TranslationCache>,
@@ -259,11 +273,14 @@ pub fn translate_with_cache(
         }
     }
 
+    // Strip leading bullet marker before NMT so engines never drop or corrupt it
+    let (bullet_prefix, body_norm) = split_leading_bullet(norm);
+
     // Detect ALL-CAPS headings before glossary masking (ignoring ZXC placeholders),
     // then mask glossary terms on the original casing so exact-case acronyms (HTTP, GET, XSS)
     // still match before lowercasing non-placeholder text for NMT.
-    let is_all_caps = is_all_caps_heading(norm);
-    let (masked_raw, glossary_tokens) = glossary.mask(norm);
+    let is_all_caps = is_all_caps_heading(body_norm);
+    let (masked_raw, glossary_tokens) = glossary.mask(body_norm);
     let prepped = if is_all_caps {
         lowercase_preserving_placeholders(&masked_raw)
     } else {
@@ -282,10 +299,13 @@ pub fn translate_with_cache(
         translated_parts.push(out.trim().to_string());
     }
 
-    let joined = translated_parts.join(" ");
-    let mut restored = unmask_glossary_terms(&joined, &glossary_tokens);
+    let mut joined = translated_parts.join(" ");
     if is_all_caps {
-        restored = restored.to_uppercase();
+        joined = joined.to_uppercase();
+    }
+    let mut restored = unmask_glossary_terms(&joined, &glossary_tokens);
+    if !bullet_prefix.is_empty() {
+        restored = format!("{bullet_prefix}{restored}");
     }
 
     if let Some(c) = cache {

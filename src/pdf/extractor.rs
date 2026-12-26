@@ -726,6 +726,16 @@ fn group_lines_into_blocks(
             if prev_bold != curr_bold && !prev_mono {
                 continue;
             }
+            // Separate distinct text colors (e.g. colored callout label above black prose)
+            if let (Some(pc), Some(cc)) = (
+                prev.runs.first().map(|r| r.color),
+                line.runs.first().map(|r| r.color),
+            ) {
+                let color_diff = (pc.r - cc.r).abs() + (pc.g - cc.g).abs() + (pc.b - cc.b).abs();
+                if color_diff > 0.35 && !prev_mono {
+                    continue;
+                }
+            }
 
             // Table-cell strict alignment & list-item preservation
             if line.in_table {
@@ -786,15 +796,7 @@ fn group_lines_into_blocks(
             }
 
             let trimmed = line.plain_text();
-            let t = trimmed.trim_start();
-            if t.starts_with("• ")
-                || t.starts_with("- ")
-                || t.starts_with("▪ ")
-                || t.starts_with("▸ ")
-                || t.starts_with("○ ")
-                || t.starts_with("◆ ")
-                || t.starts_with("❖ ")
-            {
+            if starts_with_list_marker(trimmed.trim_start()) {
                 continue;
             }
 
@@ -919,6 +921,29 @@ fn group_lines_into_blocks(
     blocks
 }
 
+fn starts_with_list_marker(t: &str) -> bool {
+    if t.starts_with("• ")
+        || t.starts_with("- ")
+        || t.starts_with("▪ ")
+        || t.starts_with("▸ ")
+        || t.starts_with("○ ")
+        || t.starts_with("◆ ")
+        || t.starts_with("❖ ")
+    {
+        return true;
+    }
+    // Numbered list items: "1. ", "12) ", "(1) "
+    let s = t.strip_prefix('(').unwrap_or(t);
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digits) {
+        let rest = &s[digits..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_url_or_domain_line(s: &str) -> bool {
     let t = s.trim();
     t.starts_with("http://")
@@ -962,7 +987,7 @@ fn dominant_is_sans(line: &TextLine) -> bool {
 }
 
 fn normalize_extracted_char(raw_ch: char, fn_lower: &str) -> char {
-    if raw_ch == '\u{0002}' || raw_ch == '\u{00ad}' {
+    if raw_ch == '\u{0002}' || raw_ch == '\u{00ad}' || raw_ch == '\u{2010}' {
         return '-';
     }
     if fn_lower.contains("dingbat")
@@ -1316,5 +1341,13 @@ mod tests {
         assert_eq!(blocks[1].alignment, Alignment::Right);
         assert!((blocks[1].rect.x1 - 460.0).abs() < 0.5);
         assert!(blocks[1].rect.x0 < 100.0);
+    }
+
+    #[test]
+    fn numbered_list_items_and_unicode_hyphens_handled_universally() {
+        assert_eq!(normalize_extracted_char('\u{2010}', "palatino-roman"), '-');
+        assert!(starts_with_list_marker("1. First step"));
+        assert!(starts_with_list_marker("(2) Second step"));
+        assert!(!starts_with_list_marker("2011 Wiley Publishing"));
     }
 }

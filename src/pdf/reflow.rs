@@ -208,12 +208,19 @@ fn wrap_with_slots(
             }
             return (default_x0, default_x1);
         }
-        if block.alignment == Alignment::Left && line_idx == 0 && block.line_slots.len() >= 2 {
-            let sx0 = block.line_slots[0].x0;
-            if sx0.is_finite() {
-                let indent = sx0 - default_x0;
+        if block.alignment == Alignment::Left && block.line_slots.len() >= 2 {
+            let s0 = block.line_slots[0].x0;
+            let s1 = block.line_slots[1].x0;
+            if line_idx == 0 && s0.is_finite() {
+                let indent = s0 - default_x0;
                 if indent > font_size * 0.6 && indent < font_size * 3.2 {
-                    return (sx0, default_x1);
+                    return (s0, default_x1);
+                }
+            } else if line_idx >= 1 && s0.is_finite() && s1.is_finite() {
+                // Hanging indent (bullet or numbered list where wrapped lines sit right of line 0)
+                let hang = s1 - s0;
+                if hang > font_size * 0.6 && hang < font_size * 3.2 {
+                    return (s1, default_x1);
                 }
             }
         }
