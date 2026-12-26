@@ -1,156 +1,158 @@
 # pdftrans
 
-`pdftrans` is a layout-preserving PDF translator written in Rust for Linux (`x86_64`, glibc). It translates English PDFs to Indonesian while keeping the original document structure intact: images, tables, vector diagrams, code blocks, inline monospace tokens, URLs, and formulas stay in place.
+`pdftrans` adalah penerjemah dokumen PDF berbasis Rust untuk Linux (`x86_64`, `glibc`) yang mempertahankan tata letak asli dokumen. Alat ini menerjemahkan PDF berbahasa Inggris ke bahasa Indonesia langsung di dalam stream PDF tanpa konversi ke Markdown dan tanpa rasterisasi halaman, sehingga gambar, tabel, diagram vektor, blok kode, token monospace inline, URL, dan rumus tetap berada di posisi aslinya.
 
-It supports three translation modes in a single ~12 MB binary:
+Seluruh fungsionalitas dikemas dalam satu binary rilis (~12 MB) dengan tiga mode mesin terjemahan:
 
-- **Offline local ONNX NMT**: `Helsinki-NLP/opus-mt-en-id` (default) and `Ik45/nllb-en-id-finetuned` (or custom seq2seq ONNX models) via embedded ONNX Runtime.
-- **Free cloud NMT (zero API key, zero local NMT RAM)**: `google`, `bing` (Edge Translate), `mymemory`, and `lingva`.
-- **LLM engines (cloud free tiers or local Ollama)**: `gemini` (Google AI Studio), `groq`, `openrouter`, `openai` (any OpenAI-compatible API), and `ollama`.
+- **ONNX NMT lokal (offline)**: `Helsinki-NLP/opus-mt-en-id` (bawaan) dan `Ik45/nllb-en-id-finetuned` (atau model seq2seq ONNX kustom) lewat ONNX Runtime.
+- **Cloud NMT gratis (tanpa API key, tanpa beban RAM model NMT lokal)**: `google` (dengan failover otomatis `translate.googleapis.com` ke `clients5.google.com`), `bing` (Edge Translate), `mymemory`, dan `lingva`.
+- **Mesin LLM (free tier cloud atau Ollama lokal)**: `gemini` (Google AI Studio), `groq`, `openrouter`, `openai` (semua endpoint kompatibel OpenAI), dan `ollama`.
 
-## How It Works
+## Cara Kerja
 
-`pdftrans` processes a PDF in four stages instead of converting to Markdown or rasterizing pages:
+`pdftrans` memproses PDF dalam empat tahap:
 
-1. **Hybrid layout extraction (`pdfium-render` + `DocLayout-YOLO`)**: Pdfium extracts character bounding boxes, font styles, colors, images, and vector rules (table borders and shaded row backgrounds). When enabled, DocLayout-YOLO (1024px ONNX) tags semantic regions (titles, tables, figures, captions, headers/footers, isolated formulas) and is dropped from memory before translation starts.
-2. **Classification and masking**: Code blocks, running headers/footers, TOC dot-leaders, isolated formulas, and short figure labels are marked protected. Inside translatable blocks, inline monospace spans, URLs, IPs, and file paths are masked as `ZXC{n}` tokens, and technical terms are masked in a single pass with an Aho-Corasick automaton (`GLS{n}Q`).
-3. **Translation with SQLite cache**: Offline ONNX engines run sentence-level decoding with zero-copy KV-cache and n-gram repetition suppression. Free cloud (`google`, `bing`, `lingva`) and LLM engines run in paragraph mode (up to 2,400 chars per call) with concurrency gating and interruptible backoff on HTTP 429/5xx. Results are cached in `~/.pdftrans/cache.db` keyed by BLAKE3 hash of engine/model ID, language pair, glossary signature, and normalized text.
-4. **In-place PDF rewriting (`lopdf` + `subsetter`)**: Original text operators overlapping translated blocks are stripped (including recursive cycle-safe stripping inside `/Subtype /Form` XObjects), translated lines are reflowed into the original bounding boxes with adaptive font scaling, and used Unicode glyphs are embedded as subsetted Type0/Identity-H TrueType fonts. Output is written to a sibling `.tmp` file and atomically renamed.
+1. **Ekstraksi tata letak hibrida (`pdfium-render` + `DocLayout-YOLO`)**: Pdfium mengekstrak kotak batas (*bounding box*) karakter, posisi baseline asli (`origin_y`), flag font bawaan (tebal, miring, monospace, sans-serif), warna, gambar, dan garis vektor tabel. Jika diaktifkan, DocLayout-YOLO (ONNX 1024px) menandai area semantik (judul, tabel, gambar, keterangan gambar, header/footer, rumus terisolasi) lalu dilepas dari RAM sebelum tahap terjemahan dimulai.
+2. **Klasifikasi dan masking**: Blok kode, running header/footer, halaman Daftar Isi (*TOC dot-leader*), sampul penuh, rumus terisolasi, dan label gambar pendek ditandai sebagai dilindungi (*protected*). Di dalam blok yang diterjemahkan, rentang monospace inline, URL, alamat IP, dan path file disembunyikan sebagai token `ZXC{n}`, sementara istilah teknis diproses dalam satu lintasan dengan automaton Aho-Corasick (`GLS{n}Q`).
+3. **Terjemahan dengan cache SQLite**: Mesin ONNX offline berjalan per kalimat dengan KV-cache *zero-copy* dan penekan pengulangan n-gram. Mesin cloud gratis (`google`, `bing`, `lingva`) dan LLM berjalan dalam mode paragraf (hingga 2.400 karakter per panggilan) dengan pembatasan konkurensi dan backoff yang bisa dihentikan saat HTTP 429/5xx. Hasil disimpan di `~/.pdftrans/cache.db` berdasarkan hash BLAKE3 dari ID engine/model, pasangan bahasa, tanda tangan glosarium, dan teks yang dinormalisasi.
+4. **Penulisan ulang PDF di tempat (`lopdf` + `subsetter`)**: Operator teks asli yang tumpang tindih dengan blok terjemahan dihapus (termasuk penghapusan rekursif aman-siklus di dalam `/Subtype /Form` XObject). Teks hasil terjemahan di-reflow ke kotak aslinya dengan penjangkaran baseline presisi, deteksi perataan tengah/kiri/kanan, penskalaan adaptif (termasuk penyesuaian lebar otomatis untuk judul display satu baris agar tidak menimpa subjudul), serta penyematan glyph Unicode sebagai font TrueType Type0/Identity-H yang di-subset. Objek tak terpakai dibersihkan (`prune_objects`), lalu dokumen dikompresi dengan PDF 1.5+ Object Stream (`/ObjStm`) dan ditulis secara atomik lewat file sementara `.tmp`.
 
-## Requirements
+## Prasyarat
 
-- **OS / Arch**: Linux `x86_64` (`glibc`).
-- **Build toolchain**: Rust (`cargo`, `rustc`). Optional: `mold` linker (`.cargo/config.toml` is preconfigured for `mold` and ThinLTO; remove or edit `.cargo/config.toml` if `mold` is not installed).
-- **System fonts**: Latin TrueType fonts such as `fonts-noto` or `fonts-liberation` (auto-detected from `/usr/share/fonts/`, or configurable in `~/.pdftrans/config.toml`).
-- **Optional (only for converting custom NLLB/M2M100 models)**: Python 3 with `torch`, `transformers`, `onnx`, and `onnxruntime`.
+- **OS / Arsitektur**: Linux `x86_64` (`glibc`).
+- **Toolchain build**: Rust (`cargo`, `rustc`). Opsional: linker `mold` (`.cargo/config.toml` sudah dikonfigurasi untuk `mold` dan ThinLTO; hapus atau ubah file tersebut jika `mold` belum terpasang).
+- **Font sistem**: Font Latin TrueType seperti `fonts-noto` atau `fonts-liberation` (terdeteksi otomatis dari `/usr/share/fonts/`, atau bisa diatur manual di `~/.pdftrans/config.toml`).
+- **Opsional (hanya untuk konversi model NLLB/M2M100 kustom)**: Python 3 dengan `torch`, `transformers`, `onnx`, dan `onnxruntime`.
 
-## Build and Setup
+## Kompilasi dan Setup Awal
+
+Kompilasi binary rilis:
 
 ```bash
 cargo build --release
 ```
 
-The release binary compiles to roughly 12 MB at `target/release/pdftrans`.
+Binary rilis berukuran sekitar 12 MB akan dihasilkan di `target/release/pdftrans`.
 
-Download the runtime shared libraries (`libpdfium.so`, `libonnxruntime.so`), the default INT8 translation model (`Xenova/opus-mt-en-id`), and `DocLayout-YOLO` into `~/.pdftrans/`:
+Unduh pustaka runtime (`libpdfium.so`, `libonnxruntime.so`), model terjemahan INT8 bawaan (`Xenova/opus-mt-en-id`), dan `DocLayout-YOLO` ke `~/.pdftrans/`:
 
 ```bash
 ./target/release/pdftrans setup
 ```
 
-Use `--force` to re-download assets. All downloads stream to temporary files and rename atomically on completion.
+Tambahkan `--force` jika ingin mengunduh ulang seluruh aset. Semua unduhan ditulis ke file sementara terlebih dahulu lalu di-rename secara atomik setelah selesai.
 
-## Usage
+## Panduan Penggunaan
 
-### Basic Translation
+### Terjemahan Dasar
 
 ```bash
-# Default offline engine (opus-mt-en-id)
-pdftrans translate book.pdf
+# Mesin offline bawaan (opus-mt-en-id)
+pdftrans translate buku.pdf
 
-# Specific 1-based page ranges into a standalone subset PDF
-pdftrans translate book.pdf -p 59-68 --subset-output -o chapter3.id.pdf
+# Rentang halaman tertentu (berbasis 1) menjadi file PDF terpisah
+pdftrans translate buku.pdf -p 59-68 --subset-output -o bab3.id.pdf
 
-# Bilingual output: interleaved [Original, Translated] pages for layout review
-pdftrans translate book.pdf -p 59-68 --bilingual --subset-output -o chapter3.bilingual.pdf
+# Output bilingual: halaman [Asli, Terjemahan] berselang-seling untuk pengecekan tata letak
+pdftrans translate buku.pdf -p 59-68 --bilingual --subset-output -o bab3.bilingual.pdf
 
-# Merge an external technical wordlist (.tsv, .txt, or .toml, up to 16 MB)
-pdftrans translate book.pdf -g extra_terms.tsv
+# Gabungkan daftar istilah teknis tambahan (.tsv, .txt, atau .toml, maksimal 16 MB)
+pdftrans translate buku.pdf -g istilah_tambahan.tsv
 
-# Skip DocLayout-YOLO and rely on vector/geometric heuristics only
-pdftrans translate book.pdf --no-yolo
+# Lewati DocLayout-YOLO dan gunakan heuristik geometris/vektor saja (lebih cepat)
+pdftrans translate buku.pdf --no-yolo
 ```
 
-### Free Cloud Engines (No API Key Required)
+### Mesin Cloud Gratis (Tanpa API Key)
 
-Cloud engines skip loading any local NMT weights into RAM and send full paragraphs for higher coherence:
+Mesin cloud tidak memuat bobot model NMT ke RAM lokal dan mengirim teks per paragraf penuh agar konteks kalimat lebih utuh:
 
 ```bash
-# Google Translate (free public endpoint)
-pdftrans translate book.pdf -e google
+# Google Translate (endpoint publik gratis dengan failover otomatis)
+pdftrans translate buku.pdf -e google
 
-# Microsoft Edge / Bing Translate (free short-lived JWT)
-pdftrans translate book.pdf -e bing
+# Microsoft Edge / Bing Translate (JWT publik jangka pendek)
+pdftrans translate buku.pdf -e bing
 
-# MyMemory free API (optional MYMEMORY_EMAIL env var raises daily quota)
-pdftrans translate book.pdf -e mymemory
+# MyMemory API gratis (opsional: set MYMEMORY_EMAIL untuk kuota harian lebih besar)
+pdftrans translate buku.pdf -e mymemory
 
-# Lingva open-source proxy (default https://lingva.ml, override with --api-base)
-pdftrans translate book.pdf -e lingva --api-base https://lingva.ml
+# Lingva proxy open-source (bawaan https://lingva.ml, bisa diubah dengan --api-base)
+pdftrans translate buku.pdf -e lingva --api-base https://lingva.ml
 ```
 
-### LLM Engines (Cloud Free Tiers and Local Ollama)
+### Mesin LLM (Free Tier Cloud dan Ollama Lokal)
 
-LLM engines use a strict placeholder-preserving system prompt (`ZXC{n}` and `GLS{n}Q` kept verbatim) at `temperature = 0.1` in paragraph mode. Prefer environment variables or `~/.pdftrans/config.toml` over `--api-key` so keys do not appear in shell history.
+Mesin LLM menggunakan system prompt ketat agar placeholder (`ZXC{n}` dan `GLS{n}Q`) tidak berubah pada `temperature = 0.1` dalam mode paragraf. Gunakan environment variable atau `~/.pdftrans/config.toml` alih-alih flag `--api-key` agar kunci tidak tercatat di riwayat shell.
 
 ```bash
-# Google Gemini API (free tier via Google AI Studio, default: gemini-2.5-flash)
-export GEMINI_API_KEY="your-key"
-pdftrans translate book.pdf -e gemini
+# Google Gemini API (free tier lewat Google AI Studio, bawaan: gemini-2.5-flash)
+export GEMINI_API_KEY="kunci-anda"
+pdftrans translate buku.pdf -e gemini
 
-# Groq Cloud (fast free tier, default: llama-3.3-70b-versatile)
-export GROQ_API_KEY="your-key"
-pdftrans translate book.pdf -e groq
+# Groq Cloud (free tier cepat, bawaan: llama-3.3-70b-versatile)
+export GROQ_API_KEY="kunci-anda"
+pdftrans translate buku.pdf -e groq
 
-# OpenRouter (free tier models, default: meta-llama/llama-3.3-70b-instruct:free)
-export OPENROUTER_API_KEY="your-key"
-pdftrans translate book.pdf -e openrouter -m google/gemma-3-27b-it:free
+# OpenRouter (model free tier, bawaan: meta-llama/llama-3.3-70b-instruct:free)
+export OPENROUTER_API_KEY="kunci-anda"
+pdftrans translate buku.pdf -e openrouter -m google/gemma-3-27b-it:free
 
-# Any OpenAI-compatible API (OpenAI, DeepSeek, Cerebras, Together, vLLM)
-export OPENAI_API_KEY="your-key"
-pdftrans translate book.pdf -e openai --api-base https://api.openai.com/v1 -m gpt-4o-mini
+# Semua API kompatibel OpenAI (OpenAI, DeepSeek, Cerebras, Together, vLLM)
+export OPENAI_API_KEY="kunci-anda"
+pdftrans translate buku.pdf -e openai --api-base https://api.openai.com/v1 -m gpt-4o-mini
 
-# Local Ollama (no API key needed, default: qwen2.5:7b)
-pdftrans translate book.pdf -e ollama -m qwen2.5:7b
+# Ollama lokal (tanpa API key, bawaan: qwen2.5:7b)
+pdftrans translate buku.pdf -e ollama -m qwen2.5:7b
 ```
 
-Use `--concurrency <N>` to tune parallel HTTP requests (defaults: `3` for `google`/`bing`/`lingva`/`openai`, `2` for `mymemory`/`gemini`/`groq`/`openrouter`, `1` for `ollama`).
+Gunakan `--concurrency <N>` untuk mengatur jumlah permintaan HTTP paralel (bawaan: `3` untuk `google`/`bing`/`lingva`/`openai`, `2` untuk `mymemory`/`gemini`/`groq`/`openrouter`, dan `1` untuk `ollama`).
 
-### Offline Local ONNX Engines
+### Mesin ONNX Lokal (Offline)
 
 ```bash
-# Default offline model: Helsinki-NLP/opus-mt-en-id (~77M params)
-pdftrans translate book.pdf -e opus-mt -j 8
+# Model offline bawaan: Helsinki-NLP/opus-mt-en-id (~77M parameter)
+pdftrans translate buku.pdf -e opus-mt -j 8
 
-# Higher-accuracy offline model: Ik45/nllb-en-id-finetuned (~442M params, INT8 ONNX)
-pdftrans translate book.pdf -e nllb-en-id -p 62 --subset-output -o p62.nllb.pdf
+# Model offline akurasi lebih tinggi: Ik45/nllb-en-id-finetuned (~442M parameter, INT8 ONNX)
+pdftrans translate buku.pdf -e nllb-en-id -p 62 --subset-output -o p62.nllb.pdf
 
-# Custom local ONNX model directory (overrides --engine)
-pdftrans translate book.pdf --model-dir /path/to/my-onnx-model
+# Direktori model ONNX kustom (menggantikan --engine)
+pdftrans translate buku.pdf --model-dir /path/ke/model-onnx-anda
 ```
 
-### Inspect Layout and Manage Cache
+### Inspeksi Tata Letak dan Kelola Cache
 
 ```bash
-# Print extracted blocks, YOLO classes, bounding boxes, and masked text
-pdftrans inspect book.pdf -p 59-62
+# Cetak blok teks hasil ekstraksi, kelas YOLO, bounding box, dan teks termasking
+pdftrans inspect buku.pdf -p 59-62
 
-# Show SQLite cache entry count and size
+# Lihat jumlah entri dan ukuran cache SQLite
 pdftrans cache
 
-# Clear cached translations and VACUUM cache.db
+# Hapus seluruh cache terjemahan dan jalankan VACUUM pada cache.db
 pdftrans cache --clear
 ```
 
-## Engine Summary
+## Ringkasan Engine
 
-| Engine (`-e`) | Type | API Key / Env Var | Default Model / Endpoint | Mode |
+| Engine (`-e`) | Tipe | API Key / Env Var | Model / Endpoint Bawaan | Mode |
 | --- | --- | --- | --- | --- |
-| `opus-mt` | Offline ONNX | None | `~/.pdftrans/models/opus-mt-en-id` | Sentence |
-| `nllb-en-id` | Offline ONNX | None | `~/.pdftrans/models/nllb-en-id-finetuned` | Sentence |
-| `google` | Free Cloud | None | `translate.googleapis.com` | Paragraph |
-| `bing` | Free Cloud | None | Edge Translator (`api-edge.cognitive.microsofttranslator.com`) | Paragraph |
-| `mymemory` | Free Cloud | None (`MYMEMORY_EMAIL` optional) | `api.mymemory.translated.net` | Sentence |
-| `lingva` | Free Cloud | None | `https://lingva.ml` (`--api-base`) | Paragraph |
-| `gemini` | Cloud LLM | `GEMINI_API_KEY` | `gemini-2.5-flash` | Paragraph |
-| `groq` | Cloud LLM | `GROQ_API_KEY` | `llama-3.3-70b-versatile` | Paragraph |
-| `openrouter` | Cloud LLM | `OPENROUTER_API_KEY` | `meta-llama/llama-3.3-70b-instruct:free` | Paragraph |
-| `openai` | Cloud / Custom LLM | `OPENAI_API_KEY` | `gpt-4o-mini` (`--api-base`) | Paragraph |
-| `ollama` | Local LLM | None | `qwen2.5:7b` (`http://localhost:11434/v1`) | Paragraph |
+| `opus-mt` | Offline ONNX | Tidak perlu | `~/.pdftrans/models/opus-mt-en-id` | Kalimat |
+| `nllb-en-id` | Offline ONNX | Tidak perlu | `~/.pdftrans/models/nllb-en-id-finetuned` | Kalimat |
+| `google` | Cloud Gratis | Tidak perlu | `translate.googleapis.com` | Paragraf |
+| `bing` | Cloud Gratis | Tidak perlu | Edge Translator (`api-edge.cognitive.microsofttranslator.com`) | Paragraf |
+| `mymemory` | Cloud Gratis | Tidak perlu (`MYMEMORY_EMAIL` opsional) | `api.mymemory.translated.net` | Kalimat |
+| `lingva` | Cloud Gratis | Tidak perlu | `https://lingva.ml` (`--api-base`) | Paragraf |
+| `gemini` | Cloud LLM | `GEMINI_API_KEY` | `gemini-2.5-flash` | Paragraf |
+| `groq` | Cloud LLM | `GROQ_API_KEY` | `llama-3.3-70b-versatile` | Paragraf |
+| `openrouter` | Cloud LLM | `OPENROUTER_API_KEY` | `meta-llama/llama-3.3-70b-instruct:free` | Paragraf |
+| `openai` | Cloud / LLM Kustom | `OPENAI_API_KEY` | `gpt-4o-mini` (`--api-base`) | Paragraf |
+| `ollama` | LLM Lokal | Tidak perlu | `qwen2.5:7b` (`http://localhost:11434/v1`) | Paragraf |
 
-## Converting `Ik45/nllb-en-id-finetuned` (or Custom NLLB/M2M100 Models)
+## Konversi Model `Ik45/nllb-en-id-finetuned` atau NLLB/M2M100 Kustom
 
-`pdftrans setup` installs `opus-mt-en-id` by default. To add `Ik45/nllb-en-id-finetuned` (or another Hugging Face M2M100/NLLB seq2seq model), run the bundled conversion script:
+`pdftrans setup` memasang `opus-mt-en-id` secara default. Untuk menambahkan `Ik45/nllb-en-id-finetuned` atau model seq2seq M2M100/NLLB lain dari Hugging Face, jalankan skrip konversi bawaan:
 
 ```bash
 python3 scripts/convert_nllb_en_id.py \
@@ -160,20 +162,20 @@ python3 scripts/convert_nllb_en_id.py \
   --tgt-lang ind_Latn
 ```
 
-The script exports `encoder`, `decoder_init`, and `decoder_with_past` in isolated subprocesses, quantizes `MatMul`, `Gemm`, and `Gather` weights to INT8 in memory without writing intermediate FP32 ONNX files to disk, generates `engine.toml`, and runs an ONNX Runtime verification pass.
+Skrip ini mengekspor `encoder`, `decoder_init`, dan `decoder_with_past` dalam subproses terpisah, mengkuantisasi bobot `MatMul`, `Gemm`, dan `Gather` ke INT8 langsung di memori tanpa menulis file FP32 sementara ke disk, membuat `engine.toml`, dan menjalankan uji verifikasi ONNX Runtime.
 
-### Custom Engine Directory Layout (`engine.toml`)
+### Struktur Direktori Model Kustom (`engine.toml`)
 
-Any directory passed to `--model-dir` (or placed under `~/.pdftrans/models/<name>/` and selected with `-e <name>`) needs:
+Setiap direktori yang diberikan ke `--model-dir` (atau diletakkan di `~/.pdftrans/models/<nama>/` lalu dipanggil lewat `-e <nama>`) memerlukan:
 
-- `config.json` (Hugging Face model config with `decoder_start_token_id`, `eos_token_id`, `decoder_layers`)
+- `config.json` (konfigurasi Hugging Face dengan `decoder_start_token_id`, `eos_token_id`, `decoder_layers`)
 - `tokenizer.json`
 - `encoder_model_quantized.onnx`
 - `decoder_model_quantized.onnx`
-- `decoder_with_past_model_quantized.onnx` (optional; enables O(N) KV-cache decoding)
-- `engine.toml` (optional; required when the model needs explicit source/target language tokens)
+- `decoder_with_past_model_quantized.onnx` (opsional; mengaktifkan decoding KV-cache O(N))
+- `engine.toml` (opsional; wajib jika model membutuhkan token bahasa sumber/target eksplisit)
 
-Example `engine.toml`:
+Contoh `engine.toml`:
 
 ```toml
 name = "nllb-en-id-finetuned"
@@ -185,44 +187,45 @@ forced_bos_token_id = 86786
 max_new_tokens = 384
 ```
 
-## Offline Model Comparison
+## Perbandingan Model Offline
 
-| Model | Params | Quantized Size | Published EN-ID Quality | Upstream License |
+| Model | Parameter | Ukuran Terkuantisasi | Kualitas EN-ID Terpublikasi | Lisensi Upstream |
 | --- | --- | --- | --- | --- |
-| `Helsinki-NLP/opus-mt-en-id` | ~77M | 151.5 MB | 38.3 BLEU / 0.636 chr-F (Tatoeba) | Apache-2.0 |
-| `Ik45/nllb-en-id-finetuned` | ~442M | 954.0 MB | 42.71 sacreBLEU / 66.68 chrF++ (FLORES-200 devtest) | CC-BY-NC 4.0 (Meta NLLB-200 base) |
+| `Helsinki-NLP/opus-mt-en-id` | ~77M | 151,5 MB | 38.3 BLEU / 0.636 chr-F (Tatoeba) | Apache-2.0 |
+| `Ik45/nllb-en-id-finetuned` | ~442M | 954,0 MB | 42.71 sacreBLEU / 66.68 chrF++ (FLORES-200 devtest) | CC-BY-NC 4.0 (basis Meta NLLB-200) |
 
-Note on licensing: `Ik45/nllb-en-id-finetuned` derives from Meta `facebook/nllb-200-distilled-600M`, which is distributed under CC-BY-NC 4.0 (non-commercial). Use `opus-mt-en-id` if you need an Apache-2.0 offline model.
+Catatan lisensi: `Ik45/nllb-en-id-finetuned` diturunkan dari `facebook/nllb-200-distilled-600M` milik Meta yang berlisensi CC-BY-NC 4.0 (non-komersial). Gunakan `opus-mt-en-id` jika memerlukan model offline berlisensi Apache-2.0.
 
-## Measured Offline Benchmarks
+## Benchmark Terukur
 
-Measured on a 2-vCPU Linux `x86_64` VM using *Bug Bounty Bootcamp* (Vickie Li):
+Diukur pada VM Linux `x86_64` menggunakan buku teknis *Bug Bounty Bootcamp* (Vickie Li, 418 halaman, ukuran asli 10,79 MB):
 
-| Run | Engine | Scope | Cold Total | Extract | Translate | Write | Warm Cache |
+| Pengujian | Engine | Cakupan | Total Cold | Ekstrak | Terjemah | Tulis | Catatan / Warm Cache |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Chapter 3 | `opus-mt-en-id` | 10 pages (pp. 59-68), 84 translatable / 51 protected blocks, 113 YOLO regions | 115.25s | 8.65s | 102.12s | 2.51s | 11.67s - 12.48s (translate 0.00s) |
-| Single page | `nllb-en-id-finetuned` | 1 page (p. 62), 9 translatable / 2 protected blocks, 12 YOLO regions | 24.93s | 0.98s | 12.01s (0.75 blocks/s) | 1.77s | Cached per block |
+| Buku penuh (`--no-yolo`) | `google` | 418 halaman (3.711 blok diterjemahkan / 2.241 dilindungi) | 98,27 dtk | 0,95 dtk | 94,49 dtk | 2,74 dtk | Output ~8,2 MB (kompresi `/ObjStm`) |
+| Bab 3 (2-vCPU + YOLO) | `opus-mt-en-id` | 10 halaman (hal. 59-68), 84 blok diterjemahkan / 51 dilindungi, 113 area YOLO | 115,25 dtk | 8,65 dtk | 102,12 dtk | 2,51 dtk | Warm cache: 11,67 - 12,48 dtk (terjemah 0,00 dtk) |
+| Halaman tunggal (2-vCPU + YOLO) | `nllb-en-id-finetuned` | 1 halaman (hal. 62), 9 blok diterjemahkan / 2 dilindungi, 12 area YOLO | 24,93 dtk | 0,98 dtk | 12,01 dtk | 1,77 dtk | Di-cache per blok di SQLite |
 
-## Glossary Format
+## Format Glosarium
 
-`pdftrans` ships with 589 built-in technical entries (cybersecurity, networking, web, cloud, cryptography, Linux, and common programming terms). ALL-UPPERCASE acronyms and HTTP verbs (such as `GET`, `POST`, `PUT`, `DELETE`, `API`, `DNS`, `IP`, `XSS`) require exact-case matching so ordinary lowercase words ("get", "post", "delete") are still translated normally.
+`pdftrans` menyertakan 589 entri istilah teknis bawaan (keamanan siber, jaringan, web, cloud, kriptografi, Linux, dan istilah pemrograman umum). Akronim huruf besar seluruhnya dan metode HTTP (seperti `GET`, `POST`, `PUT`, `DELETE`, `API`, `DNS`, `IP`, `XSS`) dicocokkan secara *exact-case* agar kata huruf kecil biasa ("get", "post", "delete") tetap diterjemahkan normal.
 
-External glossary files passed via `-g` support:
+File glosarium eksternal lewat flag `-g` mendukung:
 
-- **TSV / TXT**: `source_term<TAB>preferred_translation` per line, or a single column `term` to keep verbatim. Lines starting with `#` are ignored.
-- **TOML**: `[terms]` table matching `~/.pdftrans/glossary.toml`.
+- **TSV / TXT**: `istilah_sumber<TAB>terjemahan_pilihan` per baris, atau satu kolom `istilah` untuk dipertahankan apa adanya. Baris yang diawali `#` diabaikan.
+- **TOML**: tabel `[terms]` dengan format yang sama seperti `~/.pdftrans/glossary.toml`.
 
-Changing the active glossary automatically changes the BLAKE3 glossary signature in the cache key, preventing stale cached translations.
+Setiap perubahan glosarium otomatis mengubah tanda tangan BLAKE3 di kunci cache sehingga hasil terjemahan lama tidak bercampur dengan glosarium baru.
 
-## Storage Layout
+## Struktur Penyimpanan
 
-All configuration, runtime libraries, models, and cache live under `~/.pdftrans/` (override with `PDFTRANS_HOME`):
+Seluruh konfigurasi, pustaka runtime, model, dan cache disimpan terpusat di `~/.pdftrans/` (bisa diubah lewat `PDFTRANS_HOME`):
 
 ```text
 ~/.pdftrans/
-├── config.toml          # Default engine, LLM model/base/keys, threads, min_font_scale, font paths
-├── glossary.toml        # User-editable technical glossary merged with built-in terms
-├── cache.db             # SQLite WAL translation cache
+├── config.toml          # Engine bawaan, model/endpoint/key LLM, thread, min_font_scale, path font
+├── glossary.toml        # Glosarium teknis yang bisa diedit pengguna (digabung dengan bawaan)
+├── cache.db             # Cache terjemahan SQLite WAL
 ├── lib/
 │   ├── libpdfium.so
 │   └── libonnxruntime.so
@@ -232,15 +235,15 @@ All configuration, runtime libraries, models, and cache live under `~/.pdftrans/
     └── doclayout-yolo/
 ```
 
-## Signal Handling and Safety
+## Penanganan Sinyal dan Keamanan
 
-- **First `SIGINT` (`Ctrl+C`) or `SIGTERM`**: sets a cooperative cancellation flag. Active worker loops and HTTP retry backoffs stop cleanly (checked every 100ms), completed blocks remain committed in SQLite WAL cache, temporary `.tmp` files are deleted, and the process exits with code `130`.
-- **Second `SIGINT` / `SIGTERM`**: exits immediately via `_exit(130)`.
-- **Input validation**: checks that the input is a regular non-empty file containing a `%PDF-` header before loading Pdfium or translation engines.
+- **`SIGINT` (`Ctrl+C`) atau `SIGTERM` pertama**: mengaktifkan flag pembatalan kooperatif. Loop worker dan backoff HTTP berhenti bersih (dicek tiap 100 ms), blok yang sudah selesai tetap tersimpan aman di cache SQLite WAL, file sementara `.tmp` dihapus, dan proses keluar dengan kode `130`.
+- **`SIGINT` / `SIGTERM` kedua**: keluar segera melalui `_exit(130)`.
+- **Validasi input**: memastikan file input adalah file reguler tidak kosong dengan header `%PDF-` sebelum memuat Pdfium atau mesin terjemahan.
 
-## Limitations
+## Batasan
 
-- **Scanned / image-only PDFs**: `pdftrans` expects selectable text streams. It does not run OCR.
-- **Platform**: `pdftrans setup` fetches Linux `x86_64` (`glibc`) shared libraries. Other platforms require supplying `PDFIUM_LIB_PATH` and `ORT_DYLIB_PATH` manually.
-- **Unofficial free endpoints**: `google`, `bing`, and `lingva` rely on public endpoints that may throttle heavy batches; keep `--concurrency` conservative (2 to 3) and rely on `cache.db` for resume.
-- **Complex ligatures and RTL scripts**: Font embedding and reflow target Latin-script technical PDFs (English to Indonesian).
+- **PDF hasil scan / hanya gambar**: `pdftrans` membutuhkan stream teks yang dapat dipilih (*selectable text*) dan tidak menjalankan OCR.
+- **Platform**: `pdftrans setup` mengunduh pustaka shared library untuk Linux `x86_64` (`glibc`). Platform lain perlu menyediakan `PDFIUM_LIB_PATH` dan `ORT_DYLIB_PATH` secara manual.
+- **Endpoint gratis tidak resmi**: `google`, `bing`, dan `lingva` bergantung pada endpoint publik yang bisa membatasi (*throttle*) batch besar; jaga `--concurrency` tetap konservatif (2 sampai 3) dan manfaatkan `cache.db` untuk melanjutkan proses.
+- **Ligatur kompleks dan aksara RTL**: penyematan font dan reflow ditujukan untuk PDF teknis beraksara Latin (Inggris ke Indonesia).
