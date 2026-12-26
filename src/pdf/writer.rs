@@ -92,8 +92,7 @@ pub fn write_translated_pdf(
     opts: &WriteOptions,
 ) -> Result<()> {
     check_cancelled()?;
-    let mut doc = Document::load(input_path)
-        .with_context(|| format!("lopdf failed to load {}", input_path.display()))?;
+    let mut doc = load_pdf_resilient(input_path)?;
 
     // 1. Precompute reflow & record all used Unicode glyphs for font subsetting
     let mut page_reflows: HashMap<usize, Vec<(usize, crate::pdf::reflow::ReflowResult)>> =
@@ -198,6 +197,11 @@ pub fn write_translated_pdf(
             Err(_) => Vec::new(),
         };
 
+        // Isolate original page graphics state (leftover cm / clipping paths) so translated Tm is always identity user space
+        if !ops.is_empty() {
+            ops.insert(0, Operation::new("q", vec![]));
+            ops.push(Operation::new("Q", vec![]));
+        }
         ops.push(Operation::new("q", vec![]));
         for (block_id, reflow) in reflows {
             let Some(block) = layout.blocks.get(*block_id) else {
@@ -284,9 +288,9 @@ pub fn write_translated_pdf(
         )?;
     }
 
-    // Always garbage-collect replaced /Contents and /Resources orphan objects and compress streams
-    doc.prune_objects();
-    doc.compress();
+    // Remove stale XRef/Linearized objects, prune orphans, renumber 1..=N so /Size == max_id + 1,
+    // and compress streams so strict PDF validators and Linux file-explorer thumbnailers succeed cleanly.
+    prepare_doc_for_clean_save(&mut doc);
 
     check_cancelled()?;
     if let Some(parent) = output_path.parent() {
@@ -297,17 +301,8 @@ pub fn write_translated_pdf(
         }
     }
     // Atomic save via temporary sibling file so Ctrl+C or disk-full never corrupts output_path
-    // Clear stale incremental-update trailer keys so strict readers never warn about parent xref
-    doc.trailer.remove(b"Prev");
-    doc.trailer.remove(b"XRefStm");
     let tmp_path = output_path.with_extension(format!("pdftrans.{}.tmp", std::process::id()));
     let save_res: Result<()> = (|| {
-        let mut f = std::io::BufWriter::new(fs::File::create(&tmp_path)?);
-        if doc.save_modern(&mut f).is_ok() {
-            f.flush()?;
-            return Ok(());
-        }
-        drop(f);
         doc.save(&tmp_path)?;
         Ok(())
     })();
@@ -331,6 +326,27 @@ pub fn write_translated_pdf(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Splits a single `TJ` array at the first large horizontal column jump (<= -1500 glyph units)
+/// so a translated left segment can be rendered invisibly (`3 Tr`) while keeping a protected right column intact.
+fn split_tj_on_column_jump(op: &Operation) -> Option<(Vec<Object>, Vec<Object>)> {
+    let Object::Array(items) = op.operands.first()? else {
+        return None;
+    };
+    let jump_idx = items.iter().position(|o| {
+        obj_as_f32(o).map(|v| v <= -1500.0).unwrap_or(false)
+    })?;
+    if jump_idx + 1 >= items.len() {
+        return None;
+    }
+    let has_trailing_str = items[jump_idx + 1..]
+        .iter()
+        .any(|o| matches!(o, Object::String(_, _)));
+    if !has_trailing_str {
+        return None;
+    }
+    Some((items[..=jump_idx].to_vec(), items[jump_idx + 1..].to_vec()))
+}
+
 fn strip_translated_text_ops_recursive(
     doc: &mut Document,
     resources: &mut Dictionary,
@@ -485,6 +501,23 @@ fn strip_translated_text_ops_recursive(
                     let (px, py) = ctm.transform_point(lx, ly);
                     if is_in_translated(px, py) {
                         modified = true;
+                        if op.operator == "TJ" {
+                            let rx = px - origin_x;
+                            let ry = py - origin_y;
+                            let has_right_protected = protected_rects.iter().any(|r| {
+                                r.y0 <= ry + 4.0 && r.y1 >= ry - 4.0 && r.x0 > rx + 15.0
+                            });
+                            if has_right_protected {
+                                if let Some((left_part, right_part)) = split_tj_on_column_jump(&op) {
+                                    // Render translated left part invisibly (3 Tr) to advance Tm exactly to protected right column
+                                    out.push(Operation::new("Tr", vec![Object::Integer(3)]));
+                                    out.push(Operation::new("TJ", vec![Object::Array(left_part)]));
+                                    out.push(Operation::new("Tr", vec![Object::Integer(0)]));
+                                    out.push(Operation::new("TJ", vec![Object::Array(right_part)]));
+                                    continue;
+                                }
+                            }
+                        }
                         continue;
                     }
                 }
@@ -769,6 +802,78 @@ fn rebuild_page_tree(
     Ok(())
 }
 
+
+fn load_pdf_resilient(input_path: &Path) -> Result<Document> {
+    let first_err = match Document::load(input_path) {
+        Ok(doc) => return Ok(doc),
+        Err(e) => e,
+    };
+
+    // Fallback 1: strip leading UTF-8 BOM or stray bytes before `%PDF-` in memory
+    if let Ok(raw) = fs::read(input_path) {
+        if let Some(pos) = raw.windows(5).position(|w| w == b"%PDF-") {
+            if pos > 0 {
+                if let Ok(doc) = Document::load_mem(&raw[pos..]) {
+                    return Ok(doc);
+                }
+            }
+        }
+    }
+
+    // Fallback 2: repair malformed cross-reference table via `qpdf` when available in PATH
+    let repaired = std::env::temp_dir().join(format!("pdftrans_qpdf_{}.pdf", std::process::id()));
+    let qpdf_ok = std::process::Command::new("qpdf")
+        .arg(input_path)
+        .arg(&repaired)
+        .output()
+        .map(|o| (o.status.success() || o.status.code() == Some(3)) && repaired.exists())
+        .unwrap_or(false);
+    if qpdf_ok {
+        let loaded = Document::load(&repaired);
+        let _ = fs::remove_file(&repaired);
+        if let Ok(doc) = loaded {
+            return Ok(doc);
+        }
+    } else {
+        let _ = fs::remove_file(&repaired);
+    }
+
+    Err(anyhow::anyhow!(
+        "lopdf failed to load {}: {first_err}",
+        input_path.display()
+    ))
+}
+
+fn prepare_doc_for_clean_save(doc: &mut Document) {
+    let stale_ids: Vec<ObjectId> = doc
+        .objects
+        .iter()
+        .filter_map(|(&id, obj)| {
+            let dict = match obj {
+                Object::Dictionary(d) => d,
+                Object::Stream(s) => &s.dict,
+                _ => return None,
+            };
+            let is_xref = dict
+                .get(b"Type")
+                .ok()
+                .and_then(|o| o.as_name().ok())
+                .map(|n| n == b"XRef")
+                .unwrap_or(false);
+            let is_linearized = dict.has(b"Linearized");
+            (is_xref || is_linearized).then_some(id)
+        })
+        .collect();
+    for id in stale_ids {
+        doc.objects.remove(&id);
+    }
+    doc.trailer.remove(b"Prev");
+    doc.trailer.remove(b"XRefStm");
+    doc.prune_objects();
+    doc.renumber_objects();
+    doc.compress();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,4 +986,93 @@ mod tests {
         assert_eq!(get_page_origin(&doc, page_id), (18.0, 24.0));
     }
 
+    #[test]
+    fn prepare_doc_for_clean_save_strips_linearized_and_compacts_max_id() {
+        let mut doc = Document::with_version("1.6");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let catalog_id = doc.new_object_id();
+        let lin_id = (50, 0);
+        doc.objects.insert(
+            lin_id,
+            Object::Dictionary(dictionary! { "Linearized" => 1i64 }),
+        );
+        doc.max_id = 50;
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1i64,
+            }),
+        );
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+            }),
+        );
+        doc.objects.insert(
+            catalog_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => Object::Reference(pages_id),
+            }),
+        );
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        doc.trailer.set("Prev", Object::Integer(1234));
+
+        prepare_doc_for_clean_save(&mut doc);
+        assert!(!doc.trailer.has(b"Prev"));
+        assert!(doc.max_id <= 4, "expected compacted max_id <= 4, got {}", doc.max_id);
+        assert!(doc.objects.values().all(|o| {
+            !matches!(o, Object::Dictionary(d) if d.has(b"Linearized"))
+        }));
+    }
+
+    #[test]
+    fn multi_column_tj_preserves_protected_right_segment_with_invisible_tr() {
+        let mut doc = Document::with_version("1.5");
+        let mut res = Dictionary::new();
+        let tj_arr = Object::Array(vec![
+            Object::string_literal("Left prose"),
+            Object::Integer(-4500),
+            Object::string_literal("159"),
+        ]);
+        let ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new(
+                "Tm",
+                vec![
+                    Object::Real(1.0),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(1.0),
+                    Object::Real(100.0),
+                    Object::Real(500.0),
+                ],
+            ),
+            Operation::new("TJ", vec![tj_arr]),
+            Operation::new("ET", vec![]),
+        ];
+        let translated = vec![Rect::new(95.0, 495.0, 220.0, 512.0)];
+        let protected = vec![Rect::new(420.0, 495.0, 450.0, 512.0)];
+        let mut visited = HashSet::new();
+        let (out, changed) = strip_translated_text_ops_recursive(
+            &mut doc,
+            &mut res,
+            ops,
+            Matrix::identity(),
+            &translated,
+            &protected,
+            0.0,
+            0.0,
+            0,
+            &mut visited,
+        );
+        assert!(changed);
+        let op_names: Vec<&str> = out.iter().map(|o| o.operator.as_str()).collect();
+        assert_eq!(op_names, vec!["BT", "Tm", "Tr", "TJ", "Tr", "TJ", "ET"]);
+    }
 }

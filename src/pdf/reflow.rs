@@ -142,25 +142,41 @@ pub fn reflow_block(
         scale -= 0.04;
     }
 
-    // Prevent single-line headings/display titles (often condensed fonts in the source PDF)
-    // from wrapping onto 2 giant lines and colliding with a subtitle directly below.
+    // Prevent single-line headings/display titles or tight badges (e.g. white "NOTE" in a dark box)
+    // from wrapping or overflowing horizontally past their container.
     if block.lines.len() == 1
-        && (block.kind == crate::pdf::BlockKind::Heading || base_fs >= 18.0)
-        && best_lines.len() > 1
+        && ((block.kind == crate::pdf::BlockKind::Heading || base_fs >= 18.0) && best_lines.len() > 1
+            || block.is_tight_box)
     {
         let single_text = words.join(" ");
         let base_w = font.measure_text_pt(&single_text, base_fs);
         let box_w = if block.rect.width().is_finite() {
-            block.rect.width().max(base_fs * 2.5)
+            block.rect.width().max(base_fs * 2.0)
         } else {
             0.0
         };
-        if base_w > 0.0 && box_w > 0.0 {
+        if base_w > box_w * 0.98 && box_w > 0.0 {
             let fit_scale = ((box_w * 0.98) / base_w).clamp(0.35, 1.0);
-            let fs = (base_fs * fit_scale).max(5.0);
+            let fs = (base_fs * fit_scale).max(4.8);
             let lh = (base_lh * fit_scale.powf(0.88)).max(fs * 1.08);
             let wrapped = wrap_with_slots(&words, font, fs, lh, block, has_curved_slots);
-            if wrapped.len() < best_lines.len() {
+            if wrapped.len() < best_lines.len() || (block.is_tight_box && fs < best_fs) {
+                best_fs = fs;
+                best_lines = wrapped;
+            }
+        }
+    }
+
+    // Analytical vertical-fit fallback for tight table cells / callouts that still overflow max_h
+    if block.is_tight_box && best_lines.len() > 1 {
+        let cur_lh = (base_lh * (best_fs / base_fs).powf(0.88)).max(best_fs * 1.08);
+        let used_h = (best_lines.len() - 1) as f32 * cur_lh + best_fs;
+        if used_h > max_h && max_h > 0.0 {
+            let ratio = (max_h / used_h).sqrt().clamp(0.38, 0.96);
+            let fs = (best_fs * ratio).max(4.8);
+            let lh = (fs * 1.04).max(5.2);
+            let wrapped = wrap_with_slots(&words, font, fs, lh, block, has_curved_slots);
+            if wrapped.len() <= best_lines.len() {
                 best_fs = fs;
                 best_lines = wrapped;
             }
@@ -208,12 +224,20 @@ fn wrap_with_slots(
             }
             return (default_x0, default_x1);
         }
-        if block.alignment == Alignment::Left && line_idx == 0 && block.line_slots.len() >= 2 {
-            let sx0 = block.line_slots[0].x0;
-            if sx0.is_finite() {
-                let indent = sx0 - default_x0;
-                if indent > font_size * 0.6 && indent < font_size * 3.2 {
-                    return (sx0, default_x1);
+        if block.alignment == Alignment::Left && block.line_slots.len() >= 2 {
+            let s0 = block.line_slots[0].x0;
+            let s1 = block.line_slots[1].x0;
+            if line_idx == 0 && s0.is_finite() {
+                let indent = s0 - default_x0;
+                let max_indent = ((default_x1 - default_x0) * 0.35).max(font_size * 3.2);
+                if indent > font_size * 0.6 && indent < max_indent {
+                    return (s0, default_x1);
+                }
+            } else if line_idx >= 1 && s0.is_finite() && s1.is_finite() {
+                // Hanging indent (bullet or numbered list where wrapped lines sit right of line 0)
+                let hang = s1 - s0;
+                if hang > font_size * 0.6 && hang < font_size * 3.2 {
+                    return (s1, default_x1);
                 }
             }
         }

@@ -110,6 +110,20 @@ impl HybridExtractor {
         let width = page.width().value;
         let height = page.height().value;
 
+        // shortcut: skip /Rotate != 0 pages instead of rotating line-grouping & reflow axes; upgrade when rotated-page translation is needed
+        if !matches!(page.rotation().unwrap_or(PdfPageRenderRotation::None), PdfPageRenderRotation::None) {
+            return Ok(PageLayout {
+                page_index,
+                origin_y,
+                width,
+                height,
+                blocks: Vec::new(),
+                image_rects: Vec::new(),
+                yolo_regions: Vec::new(),
+                has_full_bleed_bg: false,
+            });
+        }
+
         let mut image_rects = Vec::new();
         let mut has_full_bleed_bg = false;
         let mut hints = VectorHints::default();
@@ -206,6 +220,12 @@ impl HybridExtractor {
             if raw_ch == '\r' || raw_ch == '\n' || raw_ch == '\u{feff}' {
                 continue;
             }
+            // Skip vertically/diagonally rotated glyphs (chart Y-axis labels, diagonal watermarks) so they stay untouched
+            if let Ok(deg) = ch_obj.angle_degrees() {
+                if is_rotated_glyph_angle(deg) {
+                    continue;
+                }
+            }
             let bounds = match ch_obj.loose_bounds() {
                 Ok(b) => b,
                 Err(_) => match ch_obj.tight_bounds() {
@@ -293,6 +313,9 @@ impl HybridExtractor {
             });
         }
 
+        if let Some(gutter) = detect_column_gutter(&chars, origin_x, width) {
+            hints.v_dividers.push(gutter);
+        }
         let mut lines = group_chars_into_lines(chars, &hints);
         if !yolo_regions.is_empty() {
             assign_yolo_regions(&mut lines, &yolo_regions);
@@ -313,6 +336,88 @@ impl HybridExtractor {
 }
 
 /// Assigns each extracted TextLine to its best enclosing DocLayout-YOLO semantic region.
+#[inline]
+fn is_rotated_glyph_angle(deg: f32) -> bool {
+    if !deg.is_finite() {
+        return false;
+    }
+    let norm = deg.rem_euclid(360.0);
+    norm > 12.0 && norm < 348.0
+}
+
+/// Detects a clean 2-column vertical gutter (>= 10pt wide) near the page center so narrow-gutter
+/// academic papers and modules split into columns even when DocLayout-YOLO is disabled.
+fn detect_column_gutter(chars: &[CharInfo], origin_x: f32, page_width: f32) -> Option<(f32, f32, f32)> {
+    if page_width < 200.0 || chars.len() < 80 {
+        return None;
+    }
+    let bin_w = 2.0f32;
+    let scan_x0 = origin_x + page_width * 0.35;
+    let scan_x1 = origin_x + page_width * 0.65;
+    let num_bins = ((scan_x1 - scan_x0) / bin_w).ceil().max(1.0) as usize;
+    let mut occupied = vec![false; num_bins];
+    let mut body_count = 0usize;
+    let mut y_min = f32::INFINITY;
+    let mut y_max = f32::NEG_INFINITY;
+
+    for c in chars {
+        if c.ch.is_whitespace() || c.font_size >= 13.5 {
+            continue;
+        }
+        body_count += 1;
+        y_min = y_min.min(c.rect.y0);
+        y_max = y_max.max(c.rect.y1);
+        if c.rect.x1 <= scan_x0 || c.rect.x0 >= scan_x1 {
+            continue;
+        }
+        let b0 = (((c.rect.x0 - scan_x0) / bin_w).floor().max(0.0) as usize).min(num_bins - 1);
+        let b1 = (((c.rect.x1 - scan_x0) / bin_w).floor().max(0.0) as usize).min(num_bins - 1);
+        for slot in &mut occupied[b0..=b1] {
+            *slot = true;
+        }
+    }
+    if body_count < 80 || !y_min.is_finite() || !y_max.is_finite() {
+        return None;
+    }
+
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut cur_start = 0usize;
+    let mut cur_len = 0usize;
+    for (i, &occ) in occupied.iter().enumerate() {
+        if !occ {
+            if cur_len == 0 {
+                cur_start = i;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_len = cur_len;
+                best_start = cur_start;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    // Require at least 10pt empty vertical gap (5 consecutive 2pt bins)
+    if best_len < 5 {
+        return None;
+    }
+    let gutter_x = scan_x0 + (best_start as f32 + best_len as f32 * 0.5) * bin_w;
+    let left_n = chars
+        .iter()
+        .filter(|c| !c.ch.is_whitespace() && c.font_size < 13.5 && c.rect.x1 <= gutter_x)
+        .count();
+    let right_n = chars
+        .iter()
+        .filter(|c| !c.ch.is_whitespace() && c.font_size < 13.5 && c.rect.x0 >= gutter_x)
+        .count();
+    if left_n * 100 >= body_count * 15 && right_n * 100 >= body_count * 15 {
+        Some((gutter_x, y_min, y_max))
+    } else {
+        None
+    }
+}
+
 fn assign_yolo_regions(lines: &mut [TextLine], regions: &[YoloRegion]) {
     for line in lines.iter_mut() {
         let cx = line.rect.center_x();
@@ -429,8 +534,11 @@ fn group_chars_into_lines(mut chars: Vec<CharInfo>, hints: &VectorHints) -> Vec<
                 };
 
                 let crosses_v_border = hints.has_v_divider_between(ref_x1, c.rect.x0, band_y);
+                let color_flip = last_non_ws
+                    .map(|lnw| is_contrast_inversion(lnw.color, c.color))
+                    .unwrap_or(false);
 
-                if !c.ch.is_whitespace() && (gap > col_split_gap || crosses_v_border) {
+                if !c.ch.is_whitespace() && (gap > col_split_gap || crosses_v_border || color_flip) {
                     if !cur_seg.is_empty() {
                         segments.push(cur_seg);
                         cur_seg = Vec::new();
@@ -726,6 +834,16 @@ fn group_lines_into_blocks(
             if prev_bold != curr_bold && !prev_mono {
                 continue;
             }
+            // Separate distinct text colors (e.g. colored callout label above black prose)
+            if let (Some(pc), Some(cc)) = (
+                prev.runs.first().map(|r| r.color),
+                line.runs.first().map(|r| r.color),
+            ) {
+                let color_diff = (pc.r - cc.r).abs() + (pc.g - cc.g).abs() + (pc.b - cc.b).abs();
+                if color_diff > 0.35 && !prev_mono {
+                    continue;
+                }
+            }
 
             // Table-cell strict alignment & list-item preservation
             if line.in_table {
@@ -786,15 +904,7 @@ fn group_lines_into_blocks(
             }
 
             let trimmed = line.plain_text();
-            let t = trimmed.trim_start();
-            if t.starts_with("• ")
-                || t.starts_with("- ")
-                || t.starts_with("▪ ")
-                || t.starts_with("▸ ")
-                || t.starts_with("○ ")
-                || t.starts_with("◆ ")
-                || t.starts_with("❖ ")
-            {
+            if starts_with_list_marker(trimmed.trim_start()) {
                 continue;
             }
 
@@ -896,8 +1006,10 @@ fn group_lines_into_blocks(
         .min(page_x1 - 36.0);
     let snapshot: Vec<(Rect, bool)> = blocks.iter().map(|b| (b.rect, b.is_tight_box)).collect();
     for (i, b) in blocks.iter_mut().enumerate() {
+        // Keep light-on-dark badges (e.g. white "NOTE" in a dark box) clamped to their dark container
+        let is_light_badge = b.lines.len() == 1 && color_luma(b.color) >= 0.72;
         let is_single_left = b.lines.len() == 1 && b.alignment == Alignment::Left;
-        if !b.is_tight_box && !is_single_left {
+        if is_light_badge || (!b.is_tight_box && !is_single_left) {
             continue;
         }
         let mut next_x0 = page_right_margin + 8.0;
@@ -917,6 +1029,29 @@ fn group_lines_into_blocks(
     }
 
     blocks
+}
+
+fn starts_with_list_marker(t: &str) -> bool {
+    if t.starts_with("• ")
+        || t.starts_with("- ")
+        || t.starts_with("▪ ")
+        || t.starts_with("▸ ")
+        || t.starts_with("○ ")
+        || t.starts_with("◆ ")
+        || t.starts_with("❖ ")
+    {
+        return true;
+    }
+    // Numbered list items: "1. ", "12) ", "(1) "
+    let s = t.strip_prefix('(').unwrap_or(t);
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digits) {
+        let rest = &s[digits..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_url_or_domain_line(s: &str) -> bool {
@@ -962,7 +1097,7 @@ fn dominant_is_sans(line: &TextLine) -> bool {
 }
 
 fn normalize_extracted_char(raw_ch: char, fn_lower: &str) -> char {
-    if raw_ch == '\u{0002}' || raw_ch == '\u{00ad}' {
+    if raw_ch == '\u{0002}' || raw_ch == '\u{00ad}' || raw_ch == '\u{2010}' {
         return '-';
     }
     if fn_lower.contains("dingbat")
@@ -1170,6 +1305,7 @@ fn build_text_block(id: usize, lines: Vec<TextLine>) -> TextBlock {
     .map(|(k, _)| k)
     .unwrap_or(FontFamilyKind::Serif);
 
+    let is_single_line = lines.len() == 1;
     TextBlock {
         id,
         lines,
@@ -1186,8 +1322,20 @@ fn build_text_block(id: usize, lines: Vec<TextLine>) -> TextBlock {
         masked_text: String::new(),
         placeholders: Vec::new(),
         translated_text: None,
-        is_tight_box: in_table,
+        is_tight_box: in_table || (is_single_line && color_luma(color) >= 0.72),
     }
+}
+
+#[inline]
+fn color_luma(c: ColorRgb) -> f32 {
+    0.299 * c.r + 0.587 * c.g + 0.114 * c.b
+}
+
+#[inline]
+fn is_contrast_inversion(a: ColorRgb, b: ColorRgb) -> bool {
+    let la = color_luma(a);
+    let lb = color_luma(b);
+    (la >= 0.72 && lb <= 0.35) || (la <= 0.35 && lb >= 0.72)
 }
 
 /// Detects back-of-book index entries ending with page numbers (e.g. "encryption, 312, 338-339")
@@ -1316,5 +1464,99 @@ mod tests {
         assert_eq!(blocks[1].alignment, Alignment::Right);
         assert!((blocks[1].rect.x1 - 460.0).abs() < 0.5);
         assert!(blocks[1].rect.x0 < 100.0);
+    }
+
+    #[test]
+    fn numbered_list_items_and_unicode_hyphens_handled_universally() {
+        assert_eq!(normalize_extracted_char('\u{2010}', "palatino-roman"), '-');
+        assert!(starts_with_list_marker("1. First step"));
+        assert!(starts_with_list_marker("(2) Second step"));
+        assert!(!starts_with_list_marker("2011 Wiley Publishing"));
+    }
+
+    #[test]
+    fn rotated_glyph_angles_and_two_column_gutter_detected_universally() {
+        assert!(!is_rotated_glyph_angle(0.0));
+        assert!(!is_rotated_glyph_angle(355.0));
+        assert!(is_rotated_glyph_angle(90.0));
+        assert!(is_rotated_glyph_angle(45.0));
+        assert!(is_rotated_glyph_angle(270.0));
+
+        // Simulate 2-column paper (width 500, left col [40..235], right col [250..460], 15pt gutter at x=242.5)
+        let mut chars = Vec::new();
+        for row in 0..10 {
+            let y = 600.0 - row as f32 * 14.0;
+            for i in 0..12 {
+                let lx = 40.0 + i as f32 * 15.0;
+                chars.push(CharInfo {
+                    ch: 'a',
+                    rect: Rect::new(lx, y, lx + 8.0, y + 10.0),
+                    origin_y: y + 2.0,
+                    font_name: "Times".into(),
+                    font_size: 10.0,
+                    is_bold: false,
+                    is_italic: false,
+                    is_mono: false,
+                    is_sans: false,
+                    color: ColorRgb::default(),
+                });
+                let rx = 252.0 + i as f32 * 15.0;
+                chars.push(CharInfo {
+                    ch: 'b',
+                    rect: Rect::new(rx, y, rx + 8.0, y + 10.0),
+                    origin_y: y + 2.0,
+                    font_name: "Times".into(),
+                    font_size: 10.0,
+                    is_bold: false,
+                    is_italic: false,
+                    is_mono: false,
+                    is_sans: false,
+                    color: ColorRgb::default(),
+                });
+            }
+        }
+        let g = detect_column_gutter(&chars, 0.0, 500.0).expect("should detect 15pt column gutter");
+        assert!(g.0 > 220.0 && g.0 < 260.0, "unexpected gutter_x={}", g.0);
+    }
+
+    #[test]
+    fn inline_inverted_badge_splits_from_adjacent_body_text() {
+        let white = ColorRgb { r: 1.0, g: 1.0, b: 1.0 };
+        let black = ColorRgb { r: 0.0, g: 0.0, b: 0.0 };
+        let mut chars = Vec::new();
+        for (i, ch) in "NOTE".chars().enumerate() {
+            let x = 164.0 + i as f32 * 7.5;
+            chars.push(CharInfo {
+                ch,
+                rect: Rect::new(x, 545.0, x + 7.0, 556.0),
+                origin_y: 545.3,
+                font_name: "Arial-Bold".into(),
+                font_size: 11.0,
+                is_bold: true,
+                is_italic: false,
+                is_mono: false,
+                is_sans: true,
+                color: white,
+            });
+        }
+        for (i, ch) in "For an attacker".chars().enumerate() {
+            let x = 200.5 + i as f32 * 5.0;
+            chars.push(CharInfo {
+                ch,
+                rect: Rect::new(x, 545.0, x + 4.5, 554.0),
+                origin_y: 545.3,
+                font_name: "Arial-Bold".into(),
+                font_size: 9.0,
+                is_bold: true,
+                is_italic: false,
+                is_mono: false,
+                is_sans: true,
+                color: black,
+            });
+        }
+        let lines = group_chars_into_lines(chars, &VectorHints::default());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].plain_text().trim(), "NOTE");
+        assert_eq!(lines[1].plain_text().trim(), "For an attacker");
     }
 }
