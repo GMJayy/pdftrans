@@ -72,7 +72,112 @@ pub fn is_toc_or_dot_leader_line(text: &str) -> bool {
     false
 }
 
+fn parse_roman_lower(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 8 || !s.chars().all(|c| c.is_ascii_lowercase()) {
+        return None;
+    }
+    let val = |c: char| -> Option<u32> {
+        match c {
+            'i' => Some(1),
+            'v' => Some(5),
+            'x' => Some(10),
+            'l' => Some(50),
+            'c' => Some(100),
+            _ => None,
+        }
+    };
+    let mut total = 0u32;
+    let mut prev = 0u32;
+    for c in s.chars().rev() {
+        let v = val(c)?;
+        if v < prev {
+            total = total.checked_sub(v)?;
+        } else {
+            total += v;
+            prev = v;
+        }
+    }
+    (1..=250).contains(&total).then_some(total)
+}
+
+fn parse_toc_page_num(tok: &str) -> Option<u32> {
+    if tok.chars().all(|c| c.is_ascii_digit()) {
+        let n: u32 = tok.parse().ok()?;
+        // Offset Arabic numbers above Roman front-matter (1..=250) so sequences stay monotonic
+        return (1..=5000).contains(&n).then_some(1000 + n);
+    }
+    parse_roman_lower(tok)
+}
+
+/// Detects modern dotless Table-of-Contents pages (left titles + right-aligned monotonic page numbers,
+/// either on the same extracted line or split into separate left/right column blocks).
+fn is_dotless_toc_page(layout: &PageLayout, total_lines: usize) -> bool {
+    if total_lines < 5 {
+        return false;
+    }
+    let all_lines: Vec<(&crate::pdf::TextLine, String)> = layout
+        .blocks
+        .iter()
+        .flat_map(|b| b.lines.iter())
+        .map(|l| (l, l.plain_text()))
+        .collect();
+
+    let mut rows: Vec<(f32, u32)> = Vec::new();
+    for (idx, (line, raw)) in all_lines.iter().enumerate() {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let mut parts = t.split_whitespace();
+        let Some(last) = parts.next_back() else {
+            continue;
+        };
+        let Some(pnum) = parse_toc_page_num(last) else {
+            continue;
+        };
+        if parts.clone().next().is_some() {
+            // Case A: inline "Title ... 159"
+            let alpha_count = t[..t.len() - last.len()]
+                .chars()
+                .filter(|c| c.is_alphabetic())
+                .count();
+            if alpha_count >= 2 {
+                rows.push((line.rect.center_y(), pnum));
+            }
+        } else {
+            // Case B: standalone right-column page number paired with a left-column title on the same Y row
+            let has_left_title = all_lines.iter().enumerate().any(|(j, (other, otext))| {
+                if j == idx || other.rect.x1 >= line.rect.x0 - 4.0 {
+                    return false;
+                }
+                let y_ov = line.rect.y1.min(other.rect.y1) - line.rect.y0.max(other.rect.y0);
+                let min_h = line.rect.height().min(other.rect.height()).max(1.0);
+                y_ov > min_h * 0.35 && otext.chars().filter(|c| c.is_alphabetic()).count() >= 2
+            });
+            if has_left_title {
+                rows.push((line.rect.center_y(), pnum));
+            }
+        }
+    }
+
+    if rows.len() < 5 || rows.len() * 10 < total_lines * 3 {
+        return false;
+    }
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut distinct = std::collections::HashSet::new();
+    for &(_, n) in &rows {
+        distinct.insert(n);
+    }
+    if distinct.len() < 3 {
+        return false;
+    }
+    let pairs = rows.len() - 1;
+    let non_decreasing = rows.windows(2).filter(|w| w[0].1 <= w[1].1).count();
+    non_decreasing * 10 >= pairs * 7
+}
+
 pub fn classify_page(layout: &mut PageLayout, _glossary: &Glossary) {
+    let origin_y = layout.origin_y;
     let page_w = layout.width;
     let page_h = layout.height;
 
@@ -104,7 +209,7 @@ pub fn classify_page(layout: &mut PageLayout, _glossary: &Glossary) {
         .flat_map(|b| b.lines.iter())
         .filter(|l| is_toc_or_dot_leader_line(&l.plain_text()))
         .count();
-    if toc_lines >= 4 && toc_lines * 4 >= total_lines {
+    if (toc_lines >= 4 && toc_lines * 4 >= total_lines) || is_dotless_toc_page(layout, total_lines) {
         for b in &mut layout.blocks {
             b.kind = BlockKind::TocEntry;
             b.translate = false;
@@ -129,11 +234,11 @@ pub fn classify_page(layout: &mut PageLayout, _glossary: &Glossary) {
         .collect();
 
     for (idx, block) in layout.blocks.iter_mut().enumerate() {
-        classify_block(block, page_w, page_h, has_horiz_neighbor[idx]);
+        classify_block(block, origin_y, page_w, page_h, has_horiz_neighbor[idx]);
     }
 }
 
-fn classify_block(block: &mut TextBlock, page_w: f32, page_h: f32, has_horiz_neighbor: bool) {
+fn classify_block(block: &mut TextBlock, origin_y: f32, page_w: f32, page_h: f32, has_horiz_neighbor: bool) {
     let raw_joined = join_block_lines_plain(block);
     let trimmed = raw_joined.trim();
 
@@ -188,7 +293,7 @@ fn classify_block(block: &mut TextBlock, page_w: f32, page_h: f32, has_horiz_nei
 
     // 2. Running header / footer
     if block.lines.len() <= 2
-        && (block.rect.y0 > page_h * 0.925 || block.rect.y1 < page_h * 0.075)
+        && (block.rect.y0 > origin_y + page_h * 0.925 || block.rect.y1 < origin_y + page_h * 0.075)
         && trimmed.len() < 90
     {
         block.kind = BlockKind::HeaderFooter;
@@ -556,6 +661,7 @@ mod tests {
         };
         let mut page = PageLayout {
             page_index: 10,
+            origin_y: 0.0,
             width: 504.0,
             height: 666.0,
             blocks: vec![
@@ -573,4 +679,151 @@ mod tests {
         assert!(page.blocks.iter().all(|b| !b.translate && b.kind == BlockKind::TocEntry));
     }
 
+
+    #[test]
+    fn running_header_respects_nonzero_cropbox_origin_y() {
+        use crate::pdf::{Alignment, ColorRgb, Rect, TextLine, TextRun};
+        // CropBox y in [50, 716] (height 666): top threshold is 50 + 616.05 = 666.05
+        // A body line at y=630 must stay translatable, while a running header at y=680 is protected.
+        let make_block = |id: usize, y0: f32, text: &str| TextBlock {
+            id,
+            lines: vec![TextLine {
+                runs: vec![TextRun {
+                    text: text.to_string(),
+                    rect: Rect::new(100.0, y0, 300.0, y0 + 10.0),
+                    font_name: "Times".to_string(),
+                    font_size: 10.0,
+                    is_bold: false,
+                    is_italic: false,
+                    is_mono: false,
+                    is_sans: false,
+                    color: ColorRgb::default(),
+                }],
+                rect: Rect::new(100.0, y0, 300.0, y0 + 10.0),
+                baseline_y: y0 + 2.0,
+                font_size: 10.0,
+                in_table: false,
+                yolo_region_id: None,
+                yolo_class: None,
+            }],
+            rect: Rect::new(100.0, y0, 300.0, y0 + 10.0),
+            line_slots: vec![],
+            alignment: Alignment::Left,
+            dominant_font: FontFamilyKind::Serif,
+            font_size: 10.0,
+            line_height: 12.0,
+            color: ColorRgb::default(),
+            kind: BlockKind::Prose,
+            yolo_class: None,
+            translate: true,
+            masked_text: String::new(),
+            placeholders: vec![],
+            translated_text: None,
+            is_tight_box: false,
+        };
+        let mut page = PageLayout {
+            page_index: 10,
+            origin_y: 50.0,
+            width: 530.0,
+            height: 666.0,
+            blocks: vec![
+                make_block(0, 680.0, "Chapter 1  Web Application Security"),
+                make_block(1, 630.0, "This is the first body sentence on the page."),
+            ],
+            image_rects: vec![],
+            yolo_regions: vec![],
+            has_full_bleed_bg: false,
+        };
+        classify_page(&mut page, &Glossary::default());
+        assert_eq!(page.blocks[0].kind, BlockKind::HeaderFooter);
+        assert!(!page.blocks[0].translate);
+        assert_eq!(page.blocks[1].kind, BlockKind::Prose);
+        assert!(page.blocks[1].translate);
+    }
+
+    #[test]
+    fn dotless_toc_page_is_protected_while_random_numeric_rows_stay_translatable() {
+        use crate::pdf::{Alignment, ColorRgb, Rect, TextLine, TextRun};
+        let mk_block = |id: usize, y: f32, x0: f32, x1: f32, text: &str| TextBlock {
+            id,
+            lines: vec![TextLine {
+                runs: vec![TextRun {
+                    text: text.to_string(),
+                    rect: Rect::new(x0, y, x1, y + 10.0),
+                    font_name: "Palatino".to_string(),
+                    font_size: 10.0,
+                    is_bold: false,
+                    is_italic: false,
+                    is_mono: false,
+                    is_sans: false,
+                    color: ColorRgb::default(),
+                }],
+                rect: Rect::new(x0, y, x1, y + 10.0),
+                baseline_y: y + 2.0,
+                font_size: 10.0,
+                in_table: false,
+                yolo_region_id: None,
+                yolo_class: None,
+            }],
+            rect: Rect::new(x0, y, x1, y + 10.0),
+            line_slots: vec![],
+            alignment: Alignment::Left,
+            dominant_font: FontFamilyKind::Serif,
+            font_size: 10.0,
+            line_height: 12.0,
+            color: ColorRgb::default(),
+            kind: BlockKind::Prose,
+            yolo_class: None,
+            translate: true,
+            masked_text: String::new(),
+            placeholders: vec![],
+            translated_text: None,
+            is_tight_box: false,
+        };
+
+        // Split-column dotless TOC (titles on left, monotonic page numbers on right)
+        let mut toc_page = PageLayout {
+            page_index: 12,
+            origin_y: 50.0,
+            width: 530.0,
+            height: 666.0,
+            blocks: vec![
+                mk_block(0, 560.0, 100.0, 350.0, "Chapter 6 Attacking Authentication"),
+                mk_block(1, 560.0, 460.0, 485.0, "159"),
+                mk_block(2, 545.0, 120.0, 350.0, "Authentication Technologies"),
+                mk_block(3, 545.0, 460.0, 485.0, "160"),
+                mk_block(4, 530.0, 120.0, 350.0, "Bad Passwords"),
+                mk_block(5, 530.0, 460.0, 485.0, "161"),
+                mk_block(6, 515.0, 120.0, 350.0, "Brute-Forcible Login"),
+                mk_block(7, 515.0, 460.0, 485.0, "162"),
+                mk_block(8, 500.0, 120.0, 350.0, "Verbose Failure Messages"),
+                mk_block(9, 500.0, 460.0, 485.0, "166"),
+            ],
+            image_rects: vec![],
+            yolo_regions: vec![],
+            has_full_bleed_bg: false,
+        };
+        classify_page(&mut toc_page, &Glossary::default());
+        assert!(toc_page.blocks.iter().all(|b| !b.translate && b.kind == BlockKind::TocEntry));
+
+        // Non-monotonic numbers (e.g. a stats/table page) must NOT be misclassified as TOC
+        let mut non_toc = PageLayout {
+            page_index: 40,
+            origin_y: 50.0,
+            width: 530.0,
+            height: 666.0,
+            blocks: vec![
+                mk_block(0, 560.0, 100.0, 400.0, "Total requests processed 840"),
+                mk_block(1, 545.0, 100.0, 400.0, "Failed login attempts 12"),
+                mk_block(2, 530.0, 100.0, 400.0, "Active sessions right now 305"),
+                mk_block(3, 515.0, 100.0, 400.0, "Blocked IP addresses 44"),
+                mk_block(4, 500.0, 100.0, 400.0, "Timeout errors logged 9"),
+            ],
+            image_rects: vec![],
+            yolo_regions: vec![],
+            has_full_bleed_bg: false,
+        };
+        classify_page(&mut non_toc, &Glossary::default());
+        assert!(non_toc.blocks.iter().any(|b| b.translate && b.kind != BlockKind::TocEntry));
+    }
 }

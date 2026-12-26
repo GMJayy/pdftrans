@@ -1,6 +1,6 @@
 [package]
 name = "pdftrans"
-version = "1.1.4"
+version = "1.1.7"
 edition = "2021"
 description = "Fast, lightweight, layout-preserving PDF translator in Rust (offline ONNX, free cloud, and LLM engines)"
 license = "MIT"

@@ -75,8 +75,8 @@ impl LoadedFont {
             if (ch as u32) < 128 {
                 sum += self.ascii_advances[ch as usize] as u32;
             } else if let Some(ref f) = face {
-                let gid = f
-                    .glyph_index(ch)
+                let gid = resolve_glyph_with_fallback(f, ch)
+                    .map(|(g, _)| g)
                     .or_else(|| f.glyph_index(' '))
                     .unwrap_or(ttf_parser::GlyphId(0));
                 sum += f.glyph_hor_advance(gid).unwrap_or(fallback_adv) as u32;
@@ -109,8 +109,8 @@ impl LoadedFont {
             if let Ok(face) = Face::parse(&self.data, 0) {
                 for ch in text.chars() {
                     if (ch as u32) >= 128 {
-                        if let Some(gid) = face.glyph_index(ch) {
-                            self.used_gids.entry(gid.0).or_insert(ch);
+                        if let Some((gid, resolved_ch)) = resolve_glyph_with_fallback(&face, ch) {
+                            self.used_gids.entry(gid.0).or_insert(resolved_ch);
                         }
                     }
                 }
@@ -121,6 +121,25 @@ impl LoadedFont {
     pub fn has_used_glyphs(&self) -> bool {
         !self.used_gids.is_empty()
     }
+}
+
+fn resolve_glyph_with_fallback(face: &Face, ch: char) -> Option<(ttf_parser::GlyphId, char)> {
+    if let Some(gid) = face.glyph_index(ch) {
+        return Some((gid, ch));
+    }
+    let fallbacks: &[char] = match ch {
+        '▪' => &['■', '•'],
+        '■' | '▸' | '○' | '◆' | '❖' => &['•'],
+        '✓' => &['•'],
+        '✗' => &['×', '•'],
+        _ => &[],
+    };
+    for &fb in fallbacks {
+        if let Some(gid) = face.glyph_index(fb) {
+            return Some((gid, fb));
+        }
+    }
+    None
 }
 
 pub struct EmbeddedFont {
@@ -153,10 +172,9 @@ impl EmbeddedFont {
             let new_gid = if code < 128 {
                 self.ascii_remapped[code as usize]
             } else if let Some(ref f) = face {
-                let orig_gid = f
-                    .glyph_index(ch)
-                    .or_else(|| f.glyph_index(' '))
-                    .map(|g| g.0)
+                let orig_gid = resolve_glyph_with_fallback(f, ch)
+                    .map(|(g, _)| g.0)
+                    .or_else(|| f.glyph_index(' ').map(|g| g.0))
                     .unwrap_or(0);
                 self.gid_map.get(&orig_gid).copied().unwrap_or(space_gid)
             } else {

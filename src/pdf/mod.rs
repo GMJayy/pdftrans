@@ -231,6 +231,7 @@ pub struct TextBlock {
 #[derive(Debug, Clone)]
 pub struct PageLayout {
     pub page_index: usize, // 0-based
+    pub origin_y: f32,
     pub width: f32,
     pub height: f32,
     pub blocks: Vec<TextBlock>,
@@ -240,4 +241,23 @@ pub struct PageLayout {
     pub yolo_regions: Vec<YoloRegion>,
     /// True when the page has a full-bleed background image (>= 80% width and height), typical of covers/posters.
     pub has_full_bleed_bg: bool,
+}
+
+/// Returns the bottom-left `(origin_x, origin_y)` of the visible page box (CropBox intersected with MediaBox).
+pub fn page_origin(page: &pdfium_render::prelude::PdfPage) -> (f32, f32) {
+    let media = page.boundaries().media().ok().map(|b| b.bounds);
+    let crop = page.boundaries().crop().ok().map(|b| b.bounds);
+    let (ox, oy) = match (crop, media) {
+        (Some(c), Some(m)) => (
+            c.left().value.max(m.left().value),
+            c.bottom().value.max(m.bottom().value),
+        ),
+        (Some(c), None) => (c.left().value, c.bottom().value),
+        (None, Some(m)) => (m.left().value, m.bottom().value),
+        (None, None) => (0.0, 0.0),
+    };
+    (
+        if ox.is_finite() { ox } else { 0.0 },
+        if oy.is_finite() { oy } else { 0.0 },
+    )
 }

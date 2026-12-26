@@ -106,6 +106,7 @@ impl HybridExtractor {
         page_index: usize,
         yolo: Option<&DocLayoutYolo>,
     ) -> Result<PageLayout> {
+        let (origin_x, origin_y) = crate::pdf::page_origin(page);
         let width = page.width().value;
         let height = page.height().value;
 
@@ -205,13 +206,6 @@ impl HybridExtractor {
             if raw_ch == '\r' || raw_ch == '\n' || raw_ch == '\u{feff}' {
                 continue;
             }
-            // Convert InDesign/PDF soft hyphens (\u{0002}, \u{00AD}) to '-' so de-hyphenation joins words cleanly
-            let ch = if raw_ch == '\u{0002}' || raw_ch == '\u{00ad}' {
-                '-'
-            } else {
-                raw_ch
-            };
-
             let bounds = match ch_obj.loose_bounds() {
                 Ok(b) => b,
                 Err(_) => match ch_obj.tight_bounds() {
@@ -229,7 +223,17 @@ impl HybridExtractor {
                 || !rect.y0.is_finite()
                 || !rect.x1.is_finite()
                 || !rect.y1.is_finite()
-                || (rect.width() <= 0.0 && ch != ' ')
+                || (rect.width() <= 0.0 && raw_ch != ' ')
+            {
+                continue;
+            }
+            // Skip hidden print slugs / bleed-area text outside the visible CropBox
+            let cx = rect.center_x();
+            let cy = rect.center_y();
+            if cx < origin_x - 4.0
+                || cx > origin_x + width + 4.0
+                || cy < origin_y - 4.0
+                || cy > origin_y + height + 4.0
             {
                 continue;
             }
@@ -238,23 +242,11 @@ impl HybridExtractor {
             let font_size = ch_obj.scaled_font_size().value.max(4.0);
             let fn_lower = font_name.to_lowercase();
 
-            let is_bold = ch_obj
-                .font_weight()
-                .map(|w| {
-                    matches!(
-                        w,
-                        PdfFontWeight::Weight600
-                            | PdfFontWeight::Weight700Bold
-                            | PdfFontWeight::Weight800
-                            | PdfFontWeight::Weight900
-                    )
-                })
-                .unwrap_or(false)
-                || fn_lower.contains("bold")
-                || fn_lower.contains("heavy")
-                || fn_lower.contains("black")
-                || fn_lower.contains("semibold")
-                || fn_lower.contains("demi");
+            // Normalize soft hyphens and legacy ZapfDingbats/Wingdings bullet glyphs to real Unicode
+            let ch = normalize_extracted_char(raw_ch, &fn_lower);
+
+            let (is_sans, is_bold) =
+                detect_font_style(ch_obj.font_weight(), &fn_lower, ch_obj.font_is_sans_serif(), font_size);
 
             let is_italic = ch_obj.font_is_italic()
                 || fn_lower.contains("italic")
@@ -270,19 +262,6 @@ impl HybridExtractor {
                 || fn_lower.contains("inconsolata")
                 || fn_lower.contains("menlo")
                 || fn_lower.contains("dejavusansmono");
-
-            let is_sans = ch_obj.font_is_sans_serif()
-                || fn_lower.contains("sans")
-                || fn_lower.contains("futura")
-                || fn_lower.contains("helvetica")
-                || fn_lower.contains("arial")
-                || fn_lower.contains("heroic")
-                || fn_lower.contains("dogma")
-                || fn_lower.contains("gothic")
-                || fn_lower.contains("inter")
-                || fn_lower.contains("roboto")
-                || fn_lower.contains("calibri")
-                || fn_lower.contains("myriad");
 
             let color = ch_obj
                 .fill_color()
@@ -318,10 +297,11 @@ impl HybridExtractor {
         if !yolo_regions.is_empty() {
             assign_yolo_regions(&mut lines, &yolo_regions);
         }
-        let blocks = group_lines_into_blocks(lines, width, height, &hints);
+        let blocks = group_lines_into_blocks(lines, origin_x, width, height, &hints);
 
         Ok(PageLayout {
             page_index,
+            origin_y,
             width,
             height,
             blocks,
@@ -642,6 +622,7 @@ fn build_text_line(chars: Vec<CharInfo>, in_table: bool, has_explicit_spaces: bo
 
 fn group_lines_into_blocks(
     lines: Vec<TextLine>,
+    origin_x: f32,
     page_width: f32,
     _page_height: f32,
     hints: &VectorHints,
@@ -810,6 +791,9 @@ fn group_lines_into_blocks(
                 || t.starts_with("- ")
                 || t.starts_with("▪ ")
                 || t.starts_with("▸ ")
+                || t.starts_with("○ ")
+                || t.starts_with("◆ ")
+                || t.starts_with("❖ ")
             {
                 continue;
             }
@@ -835,13 +819,14 @@ fn group_lines_into_blocks(
 
     // Detect standalone page-centered single-line blocks (e.g. title page author/city, centered chapter titles)
     // while avoiding flush-left 1-line paragraphs that share a column x0 with other blocks on the page.
-    let page_cx = page_width * 0.5;
+    let page_x1 = origin_x + page_width;
+    let page_cx = origin_x + page_width * 0.5;
     let x0_snap: Vec<(f32, Rect)> = blocks.iter().map(|b| (b.rect.x0, b.rect)).collect();
     for (i, b) in blocks.iter_mut().enumerate() {
         if b.lines.len() == 1 && !b.is_tight_box && b.alignment == Alignment::Left {
             let cx = b.rect.center_x();
-            let left_m = b.rect.x0;
-            let right_m = page_width - b.rect.x1;
+            let left_m = b.rect.x0 - origin_x;
+            let right_m = page_x1 - b.rect.x1;
             let has_same_left_col = x0_snap
                 .iter()
                 .enumerate()
@@ -857,10 +842,45 @@ fn group_lines_into_blocks(
             {
                 b.alignment = Alignment::Center;
                 // Expand symmetrically around cx so slightly longer translations stay on 1 centered line
-                let half_avail = (cx - 36.0).min(page_width - 36.0 - cx).max(b.rect.width() * 0.5);
+                let half_avail = (cx - (origin_x + 36.0))
+                    .min(page_x1 - 36.0 - cx)
+                    .max(b.rect.width() * 0.5);
                 let target_half = (b.rect.width() * 0.75 + 24.0).min(half_avail);
                 b.rect.x0 = cx - target_half;
                 b.rect.x1 = cx + target_half;
+            }
+        }
+    }
+
+    // Detect standalone single-line right-aligned blocks (e.g. edition/subtitle lines sharing x1
+    // with a right-aligned title block, or isolated flush-right lines) and expand them leftward.
+    let right_anchors: Vec<f32> = blocks
+        .iter()
+        .filter(|b| b.alignment == Alignment::Right)
+        .map(|b| b.rect.x1)
+        .collect();
+    for (i, b) in blocks.iter_mut().enumerate() {
+        if b.lines.len() == 1 && !b.is_tight_box && b.alignment == Alignment::Left {
+            let left_m = b.rect.x0 - origin_x;
+            let right_m = page_x1 - b.rect.x1;
+            let has_same_left_col = x0_snap
+                .iter()
+                .enumerate()
+                .any(|(j, (ox0, _))| j != i && (*ox0 - b.rect.x0).abs() <= 4.0);
+            let has_horiz_neighbor = x0_snap.iter().enumerate().any(|(j, (_, orect))| {
+                j != i && (b.rect.y1.min(orect.y1) - b.rect.y0.max(orect.y0)) > 0.0
+            });
+            let matches_right_anchor = right_anchors
+                .iter()
+                .any(|&rx| (b.rect.x1 - rx).abs() <= 5.0);
+            let flush_right_isolated = left_m > page_width * 0.45 && right_m < page_width * 0.25;
+            if !has_same_left_col
+                && !has_horiz_neighbor
+                && (matches_right_anchor || flush_right_isolated)
+            {
+                b.alignment = Alignment::Right;
+                // Expand leftward so longer translations grow left while staying flush-right at x1
+                b.rect.x0 = (origin_x + 36.0).min(b.rect.x0);
             }
         }
     }
@@ -871,9 +891,9 @@ fn group_lines_into_blocks(
     let page_right_margin = blocks
         .iter()
         .map(|b| b.rect.x1)
-        .filter(|x| x.is_finite() && *x < page_width - 12.0)
-        .fold(page_width - 48.0, f32::max)
-        .min(page_width - 36.0);
+        .filter(|x| x.is_finite() && *x < page_x1 - 12.0)
+        .fold(page_x1 - 48.0, f32::max)
+        .min(page_x1 - 36.0);
     let snapshot: Vec<(Rect, bool)> = blocks.iter().map(|b| (b.rect, b.is_tight_box)).collect();
     for (i, b) in blocks.iter_mut().enumerate() {
         let is_single_left = b.lines.len() == 1 && b.alignment == Alignment::Left;
@@ -941,6 +961,81 @@ fn dominant_is_sans(line: &TextLine) -> bool {
     total > 0 && sans * 2 >= total
 }
 
+fn normalize_extracted_char(raw_ch: char, fn_lower: &str) -> char {
+    if raw_ch == '\u{0002}' || raw_ch == '\u{00ad}' {
+        return '-';
+    }
+    if fn_lower.contains("dingbat")
+        || fn_lower.contains("wingding")
+        || fn_lower.contains("webding")
+    {
+        return match raw_ch {
+            'l' => '•',
+            'm' => '○',
+            'n' | 'o' | 'p' | 'q' | 'r' => '▪',
+            't' | 'u' => '◆',
+            'v' | 'w' => '❖',
+            '4' => '✓',
+            '8' => '✗',
+            _ => raw_ch,
+        };
+    }
+    raw_ch
+}
+
+fn detect_font_style(
+    weight: Option<PdfFontWeight>,
+    fn_lower: &str,
+    is_sans_flag: bool,
+    font_size: f32,
+) -> (bool, bool) {
+    let is_sans = is_sans_flag
+        || fn_lower.contains("sans")
+        || fn_lower.contains("futura")
+        || fn_lower.contains("helvetica")
+        || fn_lower.contains("arial")
+        || fn_lower.contains("heroic")
+        || fn_lower.contains("dogma")
+        || fn_lower.contains("gothic")
+        || fn_lower.contains("inter")
+        || fn_lower.contains("roboto")
+        || fn_lower.contains("calibri")
+        || fn_lower.contains("myriad")
+        || fn_lower.contains("formata")
+        || fn_lower.contains("frutiger")
+        || fn_lower.contains("univers")
+        || fn_lower.contains("franklin")
+        || fn_lower.contains("avenir")
+        || fn_lower.contains("segoe");
+
+    let is_heavy = weight
+        .map(|w| {
+            matches!(
+                w,
+                PdfFontWeight::Weight600
+                    | PdfFontWeight::Weight700Bold
+                    | PdfFontWeight::Weight800
+                    | PdfFontWeight::Weight900
+            )
+        })
+        .unwrap_or(false)
+        || fn_lower.contains("bold")
+        || fn_lower.contains("heavy")
+        || fn_lower.contains("black")
+        || fn_lower.contains("semibold")
+        || fn_lower.contains("demi");
+
+    let is_medium = weight
+        .map(|w| matches!(w, PdfFontWeight::Weight500))
+        .unwrap_or(false)
+        || fn_lower.contains("medium")
+        || fn_lower.contains("-med")
+        || fn_lower.ends_with("med");
+
+    let is_bold = is_heavy || (is_medium && (is_sans || font_size >= 11.5));
+    (is_sans, is_bold)
+}
+
 fn detect_alignment(lines: &[TextLine]) -> Alignment {
     if lines.len() >= 2 {
         let c0 = lines[0].rect.center_x();
@@ -957,6 +1052,21 @@ fn detect_alignment(lines: &[TextLine]) -> Alignment {
         let any_right_shift = lines.iter().skip(1).any(|l| (l.rect.x1 - x1).abs() > 8.0);
         if all_centered && any_left_shift && any_right_shift {
             return Alignment::Center;
+        }
+
+        // Flush-right blocks share x1 while x0 varies; exclude first-line-indented justified prose.
+        let all_right = lines.iter().skip(1).all(|l| (l.rect.x1 - x1).abs() <= 4.5);
+        if all_right && any_left_shift {
+            let line0_wider = lines[1].rect.x0 > x0 + 8.0;
+            let deep_shift = x0 - lines[1].rect.x0 > lines[0].font_size * 3.0;
+            let ragged_rest = lines.len() >= 3
+                && lines
+                    .iter()
+                    .skip(2)
+                    .any(|l| (l.rect.x0 - lines[1].rect.x0).abs() > 8.0);
+            if line0_wider || deep_shift || ragged_rest {
+                return Alignment::Right;
+            }
         }
     }
     Alignment::Left
@@ -1142,6 +1252,7 @@ mod tests {
         indented_para.runs[0].is_bold = false; // 4pt gap below heading, indented +20pt
         let blocks = group_lines_into_blocks(
             vec![heading, indented_para],
+            0.0,
             504.0,
             666.0,
             &VectorHints::default(),
@@ -1153,5 +1264,57 @@ mod tests {
             "heading width was clamped by paragraph below: x1={}",
             blocks[0].rect.x1
         );
+    }
+
+    #[test]
+    fn nonzero_cropbox_detects_center_and_right_margin() {
+        // CropBox [55.0, 50.0, 585.0, 716.0] => origin_x=55, width=530, page_cx=320, page_x1=585
+        let centered_title = mk_line(260.0, 380.0, 600.0);
+        let left_heading = mk_line(105.0, 210.0, 520.0);
+        let blocks = group_lines_into_blocks(
+            vec![centered_title, left_heading],
+            55.0,
+            530.0,
+            666.0,
+            &VectorHints::default(),
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].alignment, Alignment::Center);
+        // Right margin should expand near page_x1 - 48 = 537, not 530 - 48 = 482
+        assert!(blocks[1].rect.x1 > 520.0, "expected x1 > 520, got {}", blocks[1].rect.x1);
+    }
+
+    #[test]
+    fn dingbat_bullets_and_medium_sans_bold_normalize_universally() {
+        assert_eq!(normalize_extracted_char('n', "oblonp+zapfdingbats"), '▪');
+        assert_eq!(normalize_extracted_char('l', "wingdings-regular"), '•');
+        assert_eq!(normalize_extracted_char('n', "palatino-roman"), 'n');
+
+        let (sans, bold) = detect_font_style(None, "oblinp+formata-medium", false, 14.0);
+        assert!(sans && bold);
+        let (sans_body, bold_body) = detect_font_style(None, "palatino-roman", false, 10.0);
+        assert!(!sans_body && !bold_body);
+    }
+
+    #[test]
+    fn right_aligned_multiline_and_single_line_blocks_preserve_right_anchor() {
+        // Multi-line flush-right title (line 0 wider than line 1, same x1=460)
+        let title = vec![mk_line(180.0, 460.0, 520.0), mk_line(210.0, 460.0, 496.0)];
+        assert_eq!(detect_alignment(&title), Alignment::Right);
+
+        // Single-line subtitle sharing x1=460 with the right-aligned title stays Right and expands leftward
+        let sub = mk_line(350.0, 460.0, 440.0);
+        let blocks = group_lines_into_blocks(
+            vec![title[0].clone(), title[1].clone(), sub],
+            55.0,
+            530.0,
+            666.0,
+            &VectorHints::default(),
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].alignment, Alignment::Right);
+        assert_eq!(blocks[1].alignment, Alignment::Right);
+        assert!((blocks[1].rect.x1 - 460.0).abs() < 0.5);
+        assert!(blocks[1].rect.x0 < 100.0);
     }
 }

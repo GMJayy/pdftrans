@@ -106,6 +106,7 @@ impl DocLayoutYolo {
     /// Renders a PDF page via Pdfium to a stride-32 aligned 1024px BGR tensor and runs DocLayout-YOLO.
     pub fn detect_page(&self, page: &PdfPage) -> Result<Vec<YoloRegion>> {
         crate::signal::check_cancelled()?;
+        let (origin_x, origin_y) = crate::pdf::page_origin(page);
         let page_w = page.width().value;
         let page_h = page.height().value;
         if !page_w.is_finite() || !page_h.is_finite() || page_w <= 0.0 || page_h <= 0.0 {
@@ -199,19 +200,15 @@ impl DocLayoutYolo {
             let x2_img = (preds[[0, i, 2]] - pad_left as f32).clamp(0.0, img_w as f32);
             let y2_img = (preds[[0, i, 3]] - pad_top as f32).clamp(0.0, img_h as f32);
 
-            // Convert image top-left origin to PDF bottom-left origin
-            let pdf_x0 = x1_img * sx;
-            let pdf_x1 = x2_img * sx;
-            let pdf_y1 = page_h - (y1_img * sy);
-            let pdf_y0 = page_h - (y2_img * sy);
-
-            if !pdf_x0.is_finite() || !pdf_y0.is_finite() || (pdf_x1 - pdf_x0).abs() < 2.0 || (pdf_y1 - pdf_y0).abs() < 2.0 {
+            // Convert rendered CropBox image coordinates (top-left origin) into raw PDF user space
+            let rect = yolo_img_box_to_pdf_rect(x1_img, y1_img, x2_img, y2_img, sx, sy, page_h, origin_x, origin_y);
+            if !rect.x0.is_finite() || !rect.y0.is_finite() || rect.width() < 2.0 || rect.height() < 2.0 {
                 continue;
             }
             regions.push(YoloRegion {
                 id: regions.len(),
                 class,
-                rect: Rect::new(pdf_x0, pdf_y0, pdf_x1, pdf_y1),
+                rect,
                 conf,
             });
         }
@@ -223,5 +220,39 @@ impl DocLayoutYolo {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         Ok(regions)
+    }
+}
+
+fn yolo_img_box_to_pdf_rect(
+    x1_img: f32,
+    y1_img: f32,
+    x2_img: f32,
+    y2_img: f32,
+    sx: f32,
+    sy: f32,
+    page_h: f32,
+    origin_x: f32,
+    origin_y: f32,
+) -> Rect {
+    Rect::new(
+        origin_x + x1_img * sx,
+        origin_y + (page_h - y2_img * sy),
+        origin_x + x2_img * sx,
+        origin_y + (page_h - y1_img * sy),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yolo_box_maps_into_nonzero_cropbox_user_space() {
+        // CropBox [55.0, 50.0, 585.0, 716.0] => page_w=530, page_h=666, rendered 1:1
+        let r = yolo_img_box_to_pdf_rect(100.0, 66.0, 400.0, 266.0, 1.0, 1.0, 666.0, 55.0, 50.0);
+        assert!((r.x0 - 155.0).abs() < 1e-3);
+        assert!((r.x1 - 455.0).abs() < 1e-3);
+        assert!((r.y0 - 450.0).abs() < 1e-3);
+        assert!((r.y1 - 650.0).abs() < 1e-3);
     }
 }

@@ -247,3 +247,17 @@ Seluruh konfigurasi, pustaka runtime, model, dan cache disimpan terpusat di `~/.
 - **Platform**: `pdftrans setup` mengunduh pustaka shared library untuk Linux `x86_64` (`glibc`). Platform lain perlu menyediakan `PDFIUM_LIB_PATH` dan `ORT_DYLIB_PATH` secara manual.
 - **Endpoint gratis tidak resmi**: `google`, `bing`, dan `lingva` bergantung pada endpoint publik yang bisa membatasi (*throttle*) batch besar; jaga `--concurrency` tetap konservatif (2 sampai 3) dan manfaatkan `cache.db` untuk melanjutkan proses.
 - **Ligatur kompleks dan aksara RTL**: penyematan font dan reflow ditujukan untuk PDF teknis beraksara Latin (Inggris ke Indonesia).
+
+## Uninstall
+
+Untuk menghapus binary terpasang (`~/.local/bin/pdftrans`, `~/.cargo/bin/pdftrans`, atau `/usr/local/bin/pdftrans`) beserta direktori data `~/.pdftrans/` (model, pustaka, konfigurasi, dan cache):
+
+```bash
+./uninstall.sh
+
+# Hapus binary saja, pertahankan model dan cache di ~/.pdftrans/
+./uninstall.sh --keep-data
+
+# Tanpa prompt konfirmasi
+./uninstall.sh -y
+```

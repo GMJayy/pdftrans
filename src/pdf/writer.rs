@@ -175,8 +175,7 @@ pub fn write_translated_pdf(
             .flat_map(|b| b.lines.iter().map(|l| l.rect))
             .collect();
 
-        let (origin_x, origin_y) = get_page_origin(&doc, page_id);
-
+        // Pdfium returns coordinates in raw PDF user space (not relative to CropBox origin).
         let mut page_resources = get_resources_dict(&doc, page_id);
         let raw_content = doc.get_page_content(page_id).unwrap_or_default();
         let mut visited_forms: HashSet<ObjectId> = HashSet::new();
@@ -189,8 +188,8 @@ pub fn write_translated_pdf(
                     Matrix::identity(),
                     &translated_rects,
                     &protected_rects,
-                    origin_x,
-                    origin_y,
+                    0.0,
+                    0.0,
                     0,
                     &mut visited_forms,
                 );
@@ -241,8 +240,8 @@ pub fn write_translated_pdf(
                         Object::Real(0.0),
                         Object::Real(0.0),
                         Object::Real(1.0),
-                        Object::Real(line.x + origin_x),
-                        Object::Real(line.baseline_y + origin_y),
+                        Object::Real(line.x),
+                        Object::Real(line.baseline_y),
                     ],
                 ));
                 ops.push(Operation::new(
@@ -666,6 +665,7 @@ fn get_resources_dict(doc: &Document, page_id: ObjectId) -> Dictionary {
     }
 }
 
+#[cfg(test)]
 fn get_page_origin(doc: &Document, page_id: ObjectId) -> (f32, f32) {
     let box_obj = get_inheritable_attr(doc, page_id, b"CropBox")
         .or_else(|| get_inheritable_attr(doc, page_id, b"MediaBox"));
