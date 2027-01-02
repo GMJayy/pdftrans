@@ -68,8 +68,12 @@ enum Commands {
         #[arg(short, long)]
         glossary: Option<PathBuf>,
 
-        /// Disable DocLayout-YOLO ONNX layout detection (use pure vector/geometric heuristics)
+        /// Enable optional DocLayout-YOLO ONNX layout detection (requires `pdftrans setup --local`)
         #[arg(long)]
+        yolo: bool,
+
+        /// Legacy no-op flag kept for backward compatibility (YOLO is now off by default)
+        #[arg(long, hide = true)]
         no_yolo: bool,
 
         /// Bypass SQLite translation cache
@@ -109,11 +113,15 @@ enum Commands {
         threads: Option<usize>,
     },
 
-    /// Download libpdfium.so, libonnxruntime.so, opus-mt-en-id, and DocLayout-YOLO into ~/.pdftrans/
+    /// Download libpdfium.so into ~/.pdftrans/ (add --local for offline ONNX & DocLayout-YOLO)
     Setup {
         /// Re-download assets even if they already exist
         #[arg(long)]
         force: bool,
+
+        /// Also download libonnxruntime.so, opus-mt-en-id, and DocLayout-YOLO (~250 MB)
+        #[arg(long)]
+        local: bool,
     },
 
     /// Inspect extracted layout blocks, YOLO regions, classifications, and masked placeholders
@@ -125,8 +133,12 @@ enum Commands {
         #[arg(short, long, default_value = "1")]
         pages: String,
 
-        /// Disable DocLayout-YOLO during inspection
+        /// Enable optional DocLayout-YOLO during inspection (requires `pdftrans setup --local`)
         #[arg(long)]
+        yolo: bool,
+
+        /// Legacy no-op flag kept for backward compatibility (YOLO is now off by default)
+        #[arg(long, hide = true)]
         no_yolo: bool,
     },
 
@@ -163,6 +175,7 @@ fn run() -> Result<()> {
             bilingual,
             subset_output,
             glossary,
+            yolo,
             no_yolo,
             no_cache,
             mock,
@@ -181,7 +194,7 @@ fn run() -> Result<()> {
             bilingual,
             subset_output,
             glossary.as_deref(),
-            no_yolo,
+            yolo && !no_yolo,
             no_cache,
             mock,
             engine.as_deref(),
@@ -192,12 +205,13 @@ fn run() -> Result<()> {
             concurrency,
             threads,
         ),
-        Commands::Setup { force } => cmd_setup(&paths, force),
+        Commands::Setup { force, local } => cmd_setup(&paths, force, local),
         Commands::Inspect {
             input,
             pages,
+            yolo,
             no_yolo,
-        } => cmd_inspect(&paths, &input, &pages, no_yolo),
+        } => cmd_inspect(&paths, &input, &pages, yolo && !no_yolo),
         Commands::Cache { clear } => cmd_cache(&paths, clear),
     }
 }
@@ -211,7 +225,7 @@ fn cmd_translate(
     bilingual: bool,
     subset_output: bool,
     extra_glossary: Option<&Path>,
-    no_yolo: bool,
+    use_yolo: bool,
     no_cache: bool,
     mock: bool,
     engine: Option<&str>,
@@ -248,8 +262,8 @@ fn cmd_translate(
         input.with_file_name(format!("{stem}.{suffix}.pdf"))
     });
 
-    // 1. Optional DocLayout-YOLO ONNX layout detector
-    let yolo = if no_yolo {
+    // 1. Optional DocLayout-YOLO ONNX layout detector (opt-in via --yolo)
+    let yolo = if !use_yolo {
         None
     } else {
         let yolo_path = paths.yolo_model_path();
@@ -263,6 +277,10 @@ fn cmd_translate(
                 }
             }
         } else {
+            eprintln!(
+                "Warning: --yolo requested but DocLayout-YOLO model not found at {}. Run `pdftrans setup --local` first; continuing with geometric heuristics.",
+                yolo_path.display()
+            );
             None
         }
     };
@@ -629,11 +647,11 @@ fn cmd_translate(
     Ok(())
 }
 
-fn cmd_inspect(paths: &AppPaths, input: &Path, pages_spec: &str, no_yolo: bool) -> Result<()> {
+fn cmd_inspect(paths: &AppPaths, input: &Path, pages_spec: &str, use_yolo: bool) -> Result<()> {
     validate_input_pdf(input)?;
     let cfg = paths.load_or_init_config()?;
     let glossary = paths.load_or_init_glossary()?;
-    let yolo = if no_yolo || !paths.yolo_model_path().exists() {
+    let yolo = if !use_yolo || !paths.yolo_model_path().exists() {
         None
     } else {
         DocLayoutYolo::load(&paths.yolo_model_path(), &paths.ort_lib_path(), cfg.intra_threads).ok()
@@ -705,8 +723,8 @@ fn cmd_cache(paths: &AppPaths, clear: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_setup(paths: &AppPaths, force: bool) -> Result<()> {
-    let cfg = paths.load_or_init_config()?;
+fn cmd_setup(paths: &AppPaths, force: bool, local: bool) -> Result<()> {
+    let _cfg = paths.load_or_init_config()?;
     let _ = paths.load_or_init_glossary()?;
 
     let http = ureq::AgentBuilder::new()
@@ -744,6 +762,16 @@ fn cmd_setup(paths: &AppPaths, force: bool) -> Result<()> {
         println!("  Saved {}", pdfium_dst.display());
     } else {
         println!("  libpdfium.so already exists (use --force to re-download)");
+    }
+
+    if !local {
+        println!(
+            "Cloud-ready setup complete! Run `pdftrans translate <file.pdf>` (default: Google Translate, zero local AI RAM)."
+        );
+        println!(
+            "Tip: run `pdftrans setup --local` only if you want offline ONNX models or `--yolo` layout detection."
+        );
+        return Ok(());
     }
 
     // 2. Download libonnxruntime.so (Linux x86_64 glibc v1.32.0) atomically
@@ -789,7 +817,7 @@ fn cmd_setup(paths: &AppPaths, force: bool) -> Result<()> {
     }
 
     // 3. Download quantized opus-mt-en-id ONNX models from HuggingFace
-    let model_dir = paths.model_dir(&cfg.model_name)?;
+    let model_dir = paths.model_dir("opus-mt-en-id")?;
     fs::create_dir_all(&model_dir)?;
     let files = [
         ("config.json", "config.json"),

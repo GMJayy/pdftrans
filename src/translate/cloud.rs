@@ -165,6 +165,55 @@ pub fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
 // 1. Google Translate Free (translate.googleapis.com/translate_a/single)
 // ============================================================================
 
+const GOOGLE_MAX_CHUNK_BYTES: usize = 3500;
+
+/// Splits oversized text for Google Translate on sentence boundaries first,
+/// falling back to word boundaries only when a single sentence exceeds `max_bytes`.
+fn chunk_text_for_google(text: &str, max_bytes: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+
+    for sent in crate::translate::split_sentences(trimmed) {
+        if sent.len() > max_bytes {
+            if !cur.is_empty() {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            let mut word_buf = String::new();
+            for word in sent.split_whitespace() {
+                if !word_buf.is_empty() && word_buf.len() + 1 + word.len() > max_bytes {
+                    chunks.push(std::mem::take(&mut word_buf));
+                }
+                if !word_buf.is_empty() {
+                    word_buf.push(' ');
+                }
+                word_buf.push_str(word);
+            }
+            if !word_buf.is_empty() {
+                chunks.push(word_buf);
+            }
+            continue;
+        }
+
+        if !cur.is_empty() && cur.len() + 1 + sent.len() > max_bytes {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(&sent);
+    }
+
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
 pub struct GoogleFreeTranslator {
     src_lang: String,
     dst_lang: String,
@@ -294,22 +343,13 @@ impl Translator for GoogleFreeTranslator {
         if trimmed.is_empty() {
             return Ok(String::new());
         }
-        // MyMemory enforces a strict 500-byte query limit; chunk longer inputs on word boundaries.
-        if trimmed.len() > 460 {
-            let mut parts = Vec::new();
-            let mut cur = String::new();
-            for word in trimmed.split_whitespace() {
-                if !cur.is_empty() && cur.len() + 1 + word.len() > 460 {
-                    parts.push(self.translate_sentence(&cur)?);
-                    cur.clear();
-                }
-                if !cur.is_empty() {
-                    cur.push(' ');
-                }
-                cur.push_str(word);
-            }
-            if !cur.is_empty() {
-                parts.push(self.translate_sentence(&cur)?);
+        // Google Translate POST supports large paragraphs (~4-5 KB); only chunk oversized
+        // inputs at sentence boundaries so normal paragraphs go in a single HTTP request.
+        if trimmed.len() > GOOGLE_MAX_CHUNK_BYTES {
+            let chunks = chunk_text_for_google(trimmed, GOOGLE_MAX_CHUNK_BYTES);
+            let mut parts = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                parts.push(self.translate_sentence(&chunk)?);
             }
             return Ok(parts.join(" "));
         }
@@ -719,6 +759,23 @@ mod tests {
         assert!(validate_api_base_url("http://127.0.0.1:8080/v1", true).is_ok());
         assert!(validate_api_base_url("http://evil.example.com/v1", true).is_err());
         assert!(validate_api_base_url("file:///etc/passwd", false).is_err());
+    }
+
+    #[test]
+    fn google_chunking_keeps_normal_paragraphs_intact_and_splits_on_sentences() {
+        let para = "This is a realistic technical paragraph explaining how HTTP smuggling works. ".repeat(15);
+        assert!(para.len() > 900 && para.len() < GOOGLE_MAX_CHUNK_BYTES);
+        let chunks = chunk_text_for_google(&para, GOOGLE_MAX_CHUNK_BYTES);
+        assert_eq!(chunks.len(), 1);
+
+        let long_doc = "First sentence explains the vulnerability clearly. Second sentence gives the mitigation details. ".repeat(50);
+        assert!(long_doc.len() > GOOGLE_MAX_CHUNK_BYTES);
+        let long_chunks = chunk_text_for_google(&long_doc, GOOGLE_MAX_CHUNK_BYTES);
+        assert!(long_chunks.len() >= 2);
+        for c in &long_chunks {
+            assert!(c.len() <= GOOGLE_MAX_CHUNK_BYTES);
+            assert!(c.ends_with('.'));
+        }
     }
 
     #[test]

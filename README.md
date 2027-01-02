@@ -13,11 +13,14 @@ curl -fLO https://github.com/GMJayy/pdftrans/releases/latest/download/pdftrans-l
 chmod +x pdftrans-linux-x86_64
 sudo mv pdftrans-linux-x86_64 /usr/local/bin/pdftrans
 
-# Unduh runtime (libpdfium.so, libonnxruntime.so) dan model bawaan ke ~/.pdftrans/
+# Setup ringan (hanya unduh libpdfium.so ke ~/.pdftrans/, ~15-20 MB)
 pdftrans setup
 
-# Terjemahkan PDF pertama Anda (mode cloud gratis, nol RAM model NMT lokal)
-pdftrans translate buku.pdf -e google --no-yolo
+# Terjemahkan PDF pertama Anda (bawaan: cloud Google gratis, heuristik geometris tanpa YOLO)
+pdftrans translate buku.pdf
+
+# Opsional: unduh juga runtime ONNX, opus-mt-en-id, dan DocLayout-YOLO (~250 MB)
+pdftrans setup --local
 ```
 
 ## Tiga Mode Mesin Terjemahan
@@ -66,7 +69,7 @@ cargo build --profile dist
 ### Perintah Dasar
 
 ```bash
-# Mesin offline bawaan (opus-mt-en-id)
+# Mode bawaan (Google Translate gratis, heuristik geometris tanpa YOLO)
 pdftrans translate buku.pdf
 
 # Rentang halaman tertentu (berbasis 1) menjadi file PDF terpisah
@@ -78,8 +81,8 @@ pdftrans translate buku.pdf -p 59-68 --bilingual --subset-output -o bab3.bilingu
 # Gabungkan daftar istilah teknis tambahan (.tsv, .txt, atau .toml, maksimal 16 MB)
 pdftrans translate buku.pdf -g istilah_tambahan.tsv
 
-# Lewati DocLayout-YOLO dan gunakan heuristik geometris/vektor saja (lebih cepat)
-pdftrans translate buku.pdf --no-yolo
+# Aktifkan deteksi tata letak DocLayout-YOLO secara opsional (butuh `pdftrans setup --local`)
+pdftrans translate buku.pdf --yolo
 ```
 
 ### Mesin Cloud Gratis (Tanpa API Key)
@@ -169,7 +172,7 @@ pdftrans cache --clear
 
 ## Konversi Model NLLB / M2M100 Kustom
 
-`pdftrans setup` memasang `opus-mt-en-id` secara default. Untuk menambahkan `Ik45/nllb-en-id-finetuned` atau model seq2seq M2M100/NLLB lain dari Hugging Face (memerlukan Python 3 dengan `torch`, `transformers`, `onnx`, dan `onnxruntime`):
+`pdftrans setup --local` memasang `opus-mt-en-id` dan DocLayout-YOLO secara opsional. Untuk menambahkan `Ik45/nllb-en-id-finetuned` atau model seq2seq M2M100/NLLB lain dari Hugging Face (memerlukan Python 3 dengan `torch`, `transformers`, `onnx`, dan `onnxruntime`):
 
 ```bash
 python3 scripts/convert_nllb_en_id.py \

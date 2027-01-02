@@ -37,7 +37,7 @@ impl Default for AppConfig {
             .map(|n| n.get())
             .unwrap_or(4);
         Self {
-            model_name: "opus-mt-en-id".to_string(),
+            model_name: "google".to_string(),
             source_lang: "en".to_string(),
             target_lang: "id".to_string(),
             intra_threads: threads.min(8),
