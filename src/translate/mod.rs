@@ -9,6 +9,7 @@ use crate::signal::check_cancelled;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use anyhow::{anyhow, Result};
 use regex::{Captures, Regex};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 pub trait Translator: Send + Sync {
@@ -16,6 +17,11 @@ pub trait Translator: Send + Sync {
     fn translate_sentence(&self, text: &str) -> Result<String>;
     /// Cloud NMT and LLM engines translate full paragraphs more accurately and with fewer HTTP calls.
     fn prefers_paragraph_mode(&self) -> bool {
+        false
+    }
+    /// LLM engines produce more natural output when glossary terms are passed as prompt hints
+    /// instead of opaque `GLS{n}Q` placeholder tokens.
+    fn prefers_prompt_glossary(&self) -> bool {
         false
     }
     /// Maximum number of blocks this engine can translate in a single batched call.
@@ -35,6 +41,22 @@ pub trait Translator: Send + Sync {
             out.push(self.translate_sentence(item)?);
         }
         Ok(out)
+    }
+    /// Translates a single block with optional matched glossary prompt hints (used by LLMs).
+    fn translate_sentence_with_glossary(
+        &self,
+        text: &str,
+        _glossary_hint: Option<&str>,
+    ) -> Result<String> {
+        self.translate_sentence(text)
+    }
+    /// Translates multiple blocks with optional matched glossary prompt hints (used by LLMs).
+    fn translate_batch_with_glossary(
+        &self,
+        items: &[&str],
+        _glossary_hint: Option<&str>,
+    ) -> Result<Vec<String>> {
+        self.translate_batch(items)
     }
 }
 
@@ -136,6 +158,48 @@ impl CompiledGlossary {
         out.push_str(&text[last_end..]);
         (out, tokens)
     }
+
+    /// Scans `texts` in O(N) and returns a compact newline-separated list of ONLY the glossary
+    /// terms that actually appear in this block/batch, for LLM prompt hints.
+    pub fn extract_prompt_hints(&self, texts: &[&str]) -> Option<String> {
+        let ac = self.ac.as_ref()?;
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut lines: Vec<String> = Vec::new();
+
+        for &text in texts {
+            let bytes = text.as_bytes();
+            for mat in ac.find_iter(text) {
+                let start = mat.start();
+                let end = mat.end();
+                let left_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+                let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+                if !left_ok || !right_ok {
+                    continue;
+                }
+                let pat_idx = mat.pattern().as_usize();
+                let (ref src, ref dst, exact_case) = self.replacements[pat_idx];
+                if exact_case && &text[start..end] != src.as_str() {
+                    continue;
+                }
+                if seen.insert(pat_idx) {
+                    if src.eq_ignore_ascii_case(dst) {
+                        lines.push(format!("- {src} (keep verbatim)"));
+                    } else {
+                        lines.push(format!("- {src} -> {dst}"));
+                    }
+                    if lines.len() >= 40 {
+                        return Some(lines.join("\n"));
+                    }
+                }
+            }
+        }
+
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
 }
 
 #[inline]
@@ -155,9 +219,52 @@ fn unmask_gls_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\bGLS\s*(\d+)(?:\s*Q)?\b").unwrap())
 }
 
+fn zxc_token_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bZXC\s*(\d+)\b").unwrap())
+}
+
 fn placeholder_token_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\b(?:ZXC\d+|GLS\d+Q)\b").unwrap())
+}
+
+/// Verifies that every `ZXC{n}` and `GLS{n}Q` placeholder token present in `source`
+/// survived translation intact in `translated`, preventing corrupted outputs from being cached.
+pub fn placeholders_intact(source: &str, translated: &str) -> bool {
+    if source.contains("ZXC") {
+        let expected_zxc: HashSet<&str> = zxc_token_regex()
+            .captures_iter(source)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .collect();
+        if !expected_zxc.is_empty() {
+            let found_zxc: HashSet<&str> = zxc_token_regex()
+                .captures_iter(translated)
+                .filter_map(|c| c.get(1).map(|m| m.as_str()))
+                .collect();
+            if !expected_zxc.is_subset(&found_zxc) {
+                return false;
+            }
+        }
+    }
+
+    if source.contains("GLS") {
+        let expected_gls: HashSet<&str> = unmask_gls_regex()
+            .captures_iter(source)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .collect();
+        if !expected_gls.is_empty() {
+            let found_gls: HashSet<&str> = unmask_gls_regex()
+                .captures_iter(translated)
+                .filter_map(|c| c.get(1).map(|m| m.as_str()))
+                .collect();
+            if !expected_gls.is_subset(&found_gls) {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 /// Checks if a text block is an ALL-CAPS heading while ignoring `ZXC{n}` / `GLS{n}Q` placeholders
@@ -280,16 +387,24 @@ struct PreparedBlock {
     prepped: String,
 }
 
-fn prepare_block_from_norm(norm: String, glossary: &CompiledGlossary) -> PreparedBlock {
+fn prepare_block_from_norm(
+    norm: String,
+    glossary: &CompiledGlossary,
+    use_gls_masking: bool,
+) -> PreparedBlock {
     // Strip leading bullet marker before NMT so engines never drop or corrupt it
     let (bullet_prefix, body_norm) = split_leading_bullet(&norm);
     let bullet_prefix = bullet_prefix.to_string();
 
     // Detect ALL-CAPS headings before glossary masking (ignoring ZXC placeholders),
-    // then mask glossary terms on the original casing so exact-case acronyms (HTTP, GET, XSS)
-    // still match before lowercasing non-placeholder text for NMT.
+    // then mask glossary terms on the original casing for NMT engines so exact-case acronyms
+    // (HTTP, GET, XSS) still match before lowercasing non-placeholder text.
     let is_all_caps = is_all_caps_heading(body_norm);
-    let (masked_raw, glossary_tokens) = glossary.mask(body_norm);
+    let (masked_raw, glossary_tokens) = if use_gls_masking {
+        glossary.mask(body_norm)
+    } else {
+        (body_norm.to_string(), Vec::new())
+    };
     let prepped = if is_all_caps {
         lowercase_preserving_placeholders(&masked_raw)
     } else {
@@ -317,7 +432,20 @@ fn finalize_block(raw_translated: &str, prep: &PreparedBlock) -> String {
     restored
 }
 
-fn translate_prepared_single(translator: &dyn Translator, prep: &PreparedBlock) -> Result<String> {
+/// Returns `(finalized_text, placeholders_ok)`. Callers only persist to SQLite cache when
+/// `placeholders_ok` is `true`, avoiding permanent cache poisoning on dropped tokens.
+fn translate_prepared_single(
+    translator: &dyn Translator,
+    prep: &PreparedBlock,
+    glossary: &CompiledGlossary,
+) -> Result<(String, bool)> {
+    let use_prompt_glossary = translator.prefers_prompt_glossary();
+    let hint = if use_prompt_glossary {
+        glossary.extract_prompt_hints(&[prep.prepped.as_str()])
+    } else {
+        None
+    };
+
     let sentences = if translator.prefers_paragraph_mode() && prep.prepped.len() <= 2400 {
         vec![prep.prepped.clone()]
     } else {
@@ -327,11 +455,17 @@ fn translate_prepared_single(translator: &dyn Translator, prep: &PreparedBlock) 
 
     for sent in sentences {
         check_cancelled()?;
-        let out = translator.translate_sentence(&sent)?;
+        let out = if use_prompt_glossary {
+            translator.translate_sentence_with_glossary(&sent, hint.as_deref())?
+        } else {
+            translator.translate_sentence(&sent)?
+        };
         translated_parts.push(out.trim().to_string());
     }
 
-    Ok(finalize_block(&translated_parts.join(" "), prep))
+    let raw_joined = translated_parts.join(" ");
+    let intact = placeholders_intact(&prep.prepped, &raw_joined);
+    Ok((finalize_block(&raw_joined, prep), intact))
 }
 
 pub fn translate_with_cache(
@@ -352,19 +486,22 @@ pub fn translate_with_cache(
         }
     }
 
-    let prep = prepare_block_from_norm(clean_text, glossary);
-    let restored = translate_prepared_single(translator, &prep)?;
+    let use_gls_masking = !translator.prefers_prompt_glossary();
+    let prep = prepare_block_from_norm(clean_text, glossary, use_gls_masking);
+    let (restored, intact) = translate_prepared_single(translator, &prep, glossary)?;
 
-    if let Some(c) = cache {
-        let _ = c.put(model, src_lang, dst_lang, gsig, &prep.norm, &restored);
+    if intact {
+        if let Some(c) = cache {
+            let _ = c.put(model, src_lang, dst_lang, gsig, &prep.norm, &restored);
+        }
     }
 
     Ok(restored)
 }
 
 /// Translates a batch of blocks with SQLite cache lookup, batched engine dispatch for eligible
-/// misses, automatic per-item fallback on batch errors/mismatches, and a single transactional
-/// `put_batch` write back to SQLite.
+/// misses, placeholder integrity validation (with single-item retry on corruption), automatic
+/// per-item fallback on batch errors/mismatches, and a single transactional `put_batch` write.
 pub fn translate_batch_with_cache(
     translator: &dyn Translator,
     cache: Option<&TranslationCache>,
@@ -385,6 +522,9 @@ pub fn translate_batch_with_cache(
 
     let model = translator.model_id();
     let gsig = glossary.signature();
+    let use_prompt_glossary = translator.prefers_prompt_glossary();
+    let use_gls_masking = !use_prompt_glossary;
+
     let mut results: Vec<Option<Result<String>>> = (0..texts.len()).map(|_| None).collect();
     let mut batchable: Vec<(usize, PreparedBlock)> = Vec::new();
     let mut oversized: Vec<(usize, PreparedBlock)> = Vec::new();
@@ -397,7 +537,7 @@ pub fn translate_batch_with_cache(
                 continue;
             }
         }
-        let prep = prepare_block_from_norm(clean_text, glossary);
+        let prep = prepare_block_from_norm(clean_text, glossary, use_gls_masking);
         if translator.prefers_paragraph_mode() && prep.prepped.len() <= 2400 {
             batchable.push((idx, prep));
         } else {
@@ -409,29 +549,60 @@ pub fn translate_batch_with_cache(
 
     if batchable.len() == 1 {
         let (idx, prep) = batchable.remove(0);
-        match translate_prepared_single(translator, &prep) {
-            Ok(restored) => {
-                to_cache.push((prep.norm, restored.clone()));
+        match translate_prepared_single(translator, &prep, glossary) {
+            Ok((restored, intact)) => {
+                if intact {
+                    to_cache.push((prep.norm, restored.clone()));
+                }
                 results[idx] = Some(Ok(restored));
             }
             Err(e) => results[idx] = Some(Err(e)),
         }
     } else if batchable.len() > 1 {
         let batch_inputs: Vec<&str> = batchable.iter().map(|(_, p)| p.prepped.as_str()).collect();
-        match translator.translate_batch(&batch_inputs) {
+        let batch_hint = if use_prompt_glossary {
+            glossary.extract_prompt_hints(&batch_inputs)
+        } else {
+            None
+        };
+        let batch_res = if use_prompt_glossary {
+            translator.translate_batch_with_glossary(&batch_inputs, batch_hint.as_deref())
+        } else {
+            translator.translate_batch(&batch_inputs)
+        };
+
+        match batch_res {
             Ok(outputs) if outputs.len() == batchable.len() => {
                 for ((idx, prep), raw_out) in batchable.into_iter().zip(outputs.into_iter()) {
-                    let restored = finalize_block(&raw_out, &prep);
-                    to_cache.push((prep.norm, restored.clone()));
-                    results[idx] = Some(Ok(restored));
+                    if placeholders_intact(&prep.prepped, &raw_out) {
+                        let restored = finalize_block(&raw_out, &prep);
+                        to_cache.push((prep.norm, restored.clone()));
+                        results[idx] = Some(Ok(restored));
+                    } else {
+                        // Retry corrupted item individually once; only cache if retry preserves placeholders
+                        match translate_prepared_single(translator, &prep, glossary) {
+                            Ok((retried, intact)) => {
+                                if intact {
+                                    to_cache.push((prep.norm, retried.clone()));
+                                }
+                                results[idx] = Some(Ok(retried));
+                            }
+                            Err(_) => {
+                                let restored = finalize_block(&raw_out, &prep);
+                                results[idx] = Some(Ok(restored));
+                            }
+                        }
+                    }
                 }
             }
             _ => {
                 // Automatic per-item fallback if batch request fails or returns mismatched count
                 for (idx, prep) in batchable {
-                    match translate_prepared_single(translator, &prep) {
-                        Ok(restored) => {
-                            to_cache.push((prep.norm, restored.clone()));
+                    match translate_prepared_single(translator, &prep, glossary) {
+                        Ok((restored, intact)) => {
+                            if intact {
+                                to_cache.push((prep.norm, restored.clone()));
+                            }
                             results[idx] = Some(Ok(restored));
                         }
                         Err(e) => results[idx] = Some(Err(e)),
@@ -442,9 +613,11 @@ pub fn translate_batch_with_cache(
     }
 
     for (idx, prep) in oversized {
-        match translate_prepared_single(translator, &prep) {
-            Ok(restored) => {
-                to_cache.push((prep.norm, restored.clone()));
+        match translate_prepared_single(translator, &prep, glossary) {
+            Ok((restored, intact)) => {
+                if intact {
+                    to_cache.push((prep.norm, restored.clone()));
+                }
                 results[idx] = Some(Ok(restored));
             }
             Err(e) => results[idx] = Some(Err(e)),
@@ -491,6 +664,7 @@ mod tests {
     use crate::translate::mock::MockTranslator;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     struct CountingBatchTranslator {
         batch_calls: AtomicUsize,
@@ -534,6 +708,90 @@ mod tests {
         }
     }
 
+    struct PromptGlossaryMock {
+        seen_inputs: Mutex<Vec<String>>,
+        seen_hints: Mutex<Vec<Option<String>>>,
+    }
+
+    impl PromptGlossaryMock {
+        fn new() -> Self {
+            Self {
+                seen_inputs: Mutex::new(Vec::new()),
+                seen_hints: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Translator for PromptGlossaryMock {
+        fn model_id(&self) -> &str {
+            "prompt-glossary-mock"
+        }
+        fn prefers_paragraph_mode(&self) -> bool {
+            true
+        }
+        fn prefers_prompt_glossary(&self) -> bool {
+            true
+        }
+        fn max_batch_items(&self) -> usize {
+            8
+        }
+        fn max_batch_chars(&self) -> usize {
+            4000
+        }
+        fn translate_sentence(&self, text: &str) -> Result<String> {
+            Ok(text.to_string())
+        }
+        fn translate_batch_with_glossary(
+            &self,
+            items: &[&str],
+            glossary_hint: Option<&str>,
+        ) -> Result<Vec<String>> {
+            self.seen_inputs
+                .lock()
+                .unwrap()
+                .extend(items.iter().map(|s| s.to_string()));
+            self.seen_hints
+                .lock()
+                .unwrap()
+                .push(glossary_hint.map(|s| s.to_string()));
+            Ok(items.iter().map(|s| format!("[LLM] {s}")).collect())
+        }
+    }
+
+    struct DroppingPlaceholderTranslator {
+        single_calls: AtomicUsize,
+        fix_on_single: bool,
+    }
+
+    impl Translator for DroppingPlaceholderTranslator {
+        fn model_id(&self) -> &str {
+            "dropping-placeholder-mock"
+        }
+        fn prefers_paragraph_mode(&self) -> bool {
+            true
+        }
+        fn max_batch_items(&self) -> usize {
+            8
+        }
+        fn max_batch_chars(&self) -> usize {
+            4000
+        }
+        fn translate_sentence(&self, text: &str) -> Result<String> {
+            self.single_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fix_on_single {
+                Ok(format!("Fixed: {text}"))
+            } else {
+                Ok("Corrupted output without token".to_string())
+            }
+        }
+        fn translate_batch(&self, items: &[&str]) -> Result<Vec<String>> {
+            Ok(items
+                .iter()
+                .map(|_| "Batch dropped token".to_string())
+                .collect())
+        }
+    }
+
     #[test]
     fn exact_case_acronyms_do_not_mask_common_words() {
         let cg = CompiledGlossary::compile(&Glossary::default());
@@ -574,6 +832,26 @@ mod tests {
         assert!(!is_all_caps_heading("Use ZXC0 and ZXC1"));
         assert!(!is_all_caps_heading("A ZXC0 ZXC1"));
         assert!(is_all_caps_heading("CHAPTER ONE OVERVIEW"));
+    }
+
+    #[test]
+    fn placeholders_intact_detects_missing_zxc_and_gls() {
+        assert!(placeholders_intact(
+            "Visit ZXC0 for GLS0Q details.",
+            "Kunjungi ZXC0 untuk detail GLS0Q."
+        ));
+        assert!(placeholders_intact(
+            "Visit ZXC0 for GLS0Q details.",
+            "Kunjungi zxc 0 untuk detail gls0."
+        ));
+        assert!(!placeholders_intact(
+            "Visit ZXC0 and ZXC1.",
+            "Kunjungi ZXC0 saja."
+        ));
+        assert!(!placeholders_intact(
+            "Check GLS0Q header.",
+            "Periksa header tersebut."
+        ));
     }
 
     #[test]
@@ -647,5 +925,64 @@ mod tests {
         assert_eq!(tr.single_calls.load(Ordering::SeqCst), 2);
         assert_eq!(out[0].as_ref().unwrap(), "[S] Alpha block.");
         assert_eq!(out[1].as_ref().unwrap(), "[S] Beta block.");
+    }
+
+    #[test]
+    fn llm_prompt_glossary_skips_gls_masking_and_extracts_only_matched_terms() {
+        let cg = CompiledGlossary::compile(&Glossary::default());
+        let tr = PromptGlossaryMock::new();
+        let inputs = [
+            "Send an HTTP POST request to ZXC0.",
+            "Prevent XSS vulnerabilities.",
+        ];
+        let out = translate_batch_with_cache(&tr, None, "en", "id", &cg, &inputs);
+        assert_eq!(out.len(), 2);
+        let seen = tr.seen_inputs.lock().unwrap();
+        // LLM receives clean natural text without GLS0Q tokens
+        assert!(!seen[0].contains("GLS"));
+        assert!(seen[0].contains("HTTP POST"));
+        assert!(seen[0].contains("ZXC0"));
+        let hints = tr.seen_hints.lock().unwrap();
+        let hint_text = hints[0].as_deref().unwrap();
+        assert!(hint_text.contains("HTTP"));
+        assert!(hint_text.contains("POST"));
+        assert!(hint_text.contains("XSS"));
+        assert!(!hint_text.contains("QUIC"));
+    }
+
+    #[test]
+    fn corrupted_placeholder_triggers_retry_and_never_poisons_cache() {
+        let tmp = PathBuf::from(format!(
+            "/tmp/pdftrans_test_integrity_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let cache = TranslationCache::open(&tmp).unwrap();
+        let cg = CompiledGlossary::compile(&Glossary::default());
+
+        // Case 1: batch drops ZXC0, single retry fixes it -> cached
+        let tr_fix = DroppingPlaceholderTranslator {
+            single_calls: AtomicUsize::new(0),
+            fix_on_single: true,
+        };
+        let inputs = ["See ZXC0 here.", "Plain sentence with nothing special."];
+        let out = translate_batch_with_cache(&tr_fix, Some(&cache), "en", "id", &cg, &inputs);
+        assert_eq!(tr_fix.single_calls.load(Ordering::SeqCst), 1);
+        assert!(out[0].as_ref().unwrap().contains("ZXC0"));
+        assert_eq!(cache.count().unwrap(), 2);
+
+        // Case 2: both batch and single drop ZXC0 -> returned but NOT cached
+        cache.clear().unwrap();
+        let tr_bad = DroppingPlaceholderTranslator {
+            single_calls: AtomicUsize::new(0),
+            fix_on_single: false,
+        };
+        let out2 = translate_batch_with_cache(&tr_bad, Some(&cache), "en", "id", &cg, &inputs);
+        assert_eq!(tr_bad.single_calls.load(Ordering::SeqCst), 1);
+        assert!(out2[0].is_ok());
+        // Only the clean second block should be written to cache, not the corrupted ZXC0 block
+        assert_eq!(cache.count().unwrap(), 1);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

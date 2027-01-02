@@ -832,6 +832,147 @@ impl Translator for LingvaTranslator {
     }
 }
 
+// ============================================================================
+// 5. Auto Failover Translator (primary -> fallback with sticky circuit breaker)
+// ============================================================================
+
+pub struct FailoverTranslator {
+    model_id_name: String,
+    primary: Box<dyn Translator>,
+    fallback: Box<dyn Translator>,
+    prefer_fallback: std::sync::atomic::AtomicBool,
+    consecutive_primary_failures: std::sync::atomic::AtomicUsize,
+}
+
+impl FailoverTranslator {
+    pub fn new(
+        model_id: &str,
+        primary: Box<dyn Translator>,
+        fallback: Box<dyn Translator>,
+    ) -> Self {
+        Self {
+            model_id_name: model_id.to_string(),
+            primary,
+            fallback,
+            prefer_fallback: std::sync::atomic::AtomicBool::new(false),
+            consecutive_primary_failures: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn record_primary_success(&self) {
+        self.consecutive_primary_failures
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn record_primary_failure(&self) {
+        let fails = self
+            .consecutive_primary_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if fails >= 2 {
+            self.prefer_fallback
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Translator for FailoverTranslator {
+    fn model_id(&self) -> &str {
+        &self.model_id_name
+    }
+
+    fn prefers_paragraph_mode(&self) -> bool {
+        self.primary.prefers_paragraph_mode() && self.fallback.prefers_paragraph_mode()
+    }
+
+    fn max_batch_items(&self) -> usize {
+        self.primary
+            .max_batch_items()
+            .min(self.fallback.max_batch_items())
+            .max(1)
+    }
+
+    fn max_batch_chars(&self) -> usize {
+        let p = self.primary.max_batch_chars();
+        let f = self.fallback.max_batch_chars();
+        if p == 0 || f == 0 {
+            0
+        } else {
+            p.min(f)
+        }
+    }
+
+    fn translate_sentence(&self, text: &str) -> Result<String> {
+        if self
+            .prefer_fallback
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return match self.fallback.translate_sentence(text) {
+                Ok(v) => Ok(v),
+                Err(fb_err) => {
+                    if crate::signal::is_cancelled() {
+                        return Err(fb_err);
+                    }
+                    self.primary
+                        .translate_sentence(text)
+                        .map_err(|p_err| anyhow!("fallback failed ({fb_err}); primary failed ({p_err})"))
+                }
+            };
+        }
+
+        match self.primary.translate_sentence(text) {
+            Ok(v) => {
+                self.record_primary_success();
+                Ok(v)
+            }
+            Err(primary_err) => {
+                if crate::signal::is_cancelled() {
+                    return Err(primary_err);
+                }
+                self.record_primary_failure();
+                self.fallback
+                    .translate_sentence(text)
+                    .map_err(|fb_err| anyhow!("primary failed ({primary_err}); fallback failed ({fb_err})"))
+            }
+        }
+    }
+
+    fn translate_batch(&self, items: &[&str]) -> Result<Vec<String>> {
+        if self
+            .prefer_fallback
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return match self.fallback.translate_batch(items) {
+                Ok(v) => Ok(v),
+                Err(fb_err) => {
+                    if crate::signal::is_cancelled() {
+                        return Err(fb_err);
+                    }
+                    self.primary
+                        .translate_batch(items)
+                        .map_err(|p_err| anyhow!("fallback batch failed ({fb_err}); primary batch failed ({p_err})"))
+                }
+            };
+        }
+
+        match self.primary.translate_batch(items) {
+            Ok(v) => {
+                self.record_primary_success();
+                Ok(v)
+            }
+            Err(primary_err) => {
+                if crate::signal::is_cancelled() {
+                    return Err(primary_err);
+                }
+                self.record_primary_failure();
+                self.fallback
+                    .translate_batch(items)
+                    .map_err(|fb_err| anyhow!("primary batch failed ({primary_err}); fallback batch failed ({fb_err})"))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,6 +1070,63 @@ mod tests {
 
         let warn = r#"{"responseStatus":200,"quotaFinished":false,"responseData":{"translatedText":"MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY"}}"#;
         assert!(MyMemoryTranslator::parse_response(warn).is_err());
+    }
+
+    #[test]
+    fn failover_translator_switches_to_fallback_and_sticks_after_repeated_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct StubTranslator {
+            id: &'static str,
+            fail: bool,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Translator for StubTranslator {
+            fn model_id(&self) -> &str {
+                self.id
+            }
+            fn prefers_paragraph_mode(&self) -> bool {
+                true
+            }
+            fn max_batch_items(&self) -> usize {
+                12
+            }
+            fn max_batch_chars(&self) -> usize {
+                2800
+            }
+            fn translate_sentence(&self, text: &str) -> Result<String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail {
+                    Err(anyhow!("{} rate limited", self.id))
+                } else {
+                    Ok(format!("[{}] {text}", self.id))
+                }
+            }
+        }
+
+        let p_calls = Arc::new(AtomicUsize::new(0));
+        let f_calls = Arc::new(AtomicUsize::new(0));
+        let tr = FailoverTranslator::new(
+            "auto-cloud",
+            Box::new(StubTranslator {
+                id: "primary",
+                fail: true,
+                calls: p_calls.clone(),
+            }),
+            Box::new(StubTranslator {
+                id: "fallback",
+                fail: false,
+                calls: f_calls.clone(),
+            }),
+        );
+
+        assert_eq!(tr.translate_sentence("one").unwrap(), "[fallback] one");
+        assert_eq!(tr.translate_sentence("two").unwrap(), "[fallback] two");
+        // After 2 consecutive failures, circuit breaker sticks to fallback without calling primary again
+        assert_eq!(tr.translate_sentence("three").unwrap(), "[fallback] three");
+        assert_eq!(p_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(f_calls.load(Ordering::SeqCst), 3);
     }
 
 }

@@ -24,7 +24,8 @@ use crate::pdf::font::FontRegistry;
 use crate::pdf::layout_ai::DocLayoutYolo;
 use crate::pdf::writer::{write_translated_pdf, WriteOptions};
 use crate::translate::cloud::{
-    BingFreeTranslator, GoogleFreeTranslator, LingvaTranslator, MyMemoryTranslator,
+    BingFreeTranslator, FailoverTranslator, GoogleFreeTranslator, LingvaTranslator,
+    MyMemoryTranslator,
 };
 use crate::translate::llm::{GeminiLlmTranslator, OpenAiCompatTranslator};
 use crate::translate::mock::MockTranslator;
@@ -85,7 +86,7 @@ enum Commands {
         #[arg(long)]
         mock: bool,
 
-        /// Translation engine: offline ("opus-mt", "nllb-en-id"), free cloud ("google", "bing", "mymemory", "lingva"), or LLM ("gemini", "groq", "openrouter", "openai", "ollama")
+        /// Translation engine: free cloud ("google", "bing", "auto", "mymemory", "lingva"), LLM ("gemini", "groq", "openrouter", "openai", "ollama"), or offline ("opus-mt", "nllb-en-id")
         #[arg(short = 'e', long)]
         engine: Option<String>,
 
@@ -375,6 +376,15 @@ fn cmd_translate(
                 let c = concurrency.unwrap_or(3);
                 println!("Using free cloud engine: Microsoft Edge / Bing Translate (concurrency={c}).");
                 Box::new(BingFreeTranslator::new(&cfg.source_lang, &cfg.target_lang, c))
+            }
+            "auto" | "auto-cloud" => {
+                let c = concurrency.unwrap_or(3);
+                println!("Using auto cloud engine: Google Translate -> Bing Edge failover (concurrency={c}).");
+                Box::new(FailoverTranslator::new(
+                    "auto-cloud",
+                    Box::new(GoogleFreeTranslator::new(&cfg.source_lang, &cfg.target_lang, c)),
+                    Box::new(BingFreeTranslator::new(&cfg.source_lang, &cfg.target_lang, c)),
+                ))
             }
             "mymemory" | "mymemory-free" => {
                 let c = concurrency.unwrap_or(2);
