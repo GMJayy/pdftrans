@@ -338,6 +338,52 @@ impl Translator for GoogleFreeTranslator {
         true
     }
 
+    fn max_batch_items(&self) -> usize {
+        12
+    }
+
+    fn max_batch_chars(&self) -> usize {
+        2800
+    }
+
+    fn translate_batch(&self, items: &[&str]) -> Result<Vec<String>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            return Ok(vec![self.translate_sentence(items[0])?]);
+        }
+        if items
+            .iter()
+            .any(|s| s.trim().is_empty() || s.contains('\n') || s.contains('\r'))
+        {
+            return Err(anyhow!(
+                "Google batch requires non-empty single-line items"
+            ));
+        }
+        let joined = items
+            .iter()
+            .map(|s| s.trim())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if joined.len() > GOOGLE_MAX_CHUNK_BYTES {
+            return Err(anyhow!("Google batch payload exceeds chunk limit"));
+        }
+        let translated = self.translate_sentence(&joined)?;
+        let lines: Vec<String> = translated
+            .split('\n')
+            .map(|l| l.trim().to_string())
+            .collect();
+        if lines.len() != items.len() || lines.iter().any(|l| l.is_empty()) {
+            return Err(anyhow!(
+                "Google batch line count mismatch ({} vs {})",
+                lines.len(),
+                items.len()
+            ));
+        }
+        Ok(lines)
+    }
+
     fn translate_sentence(&self, text: &str) -> Result<String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -453,40 +499,51 @@ impl BingFreeTranslator {
         Ok(tok)
     }
 
-    fn parse_response(body: &str) -> Result<String> {
+    fn parse_batch_response(body: &str, expected: usize) -> Result<Vec<String>> {
         let json: Value =
             serde_json::from_str(body).context("Failed to parse Bing Translate JSON response")?;
-        json.get(0)
-            .and_then(|v| v.get("translations"))
-            .and_then(|v| v.get(0))
-            .and_then(|v| v.get("text"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .ok_or_else(|| anyhow!("Unexpected Bing Translate JSON structure"))
-    }
-}
-
-impl Translator for BingFreeTranslator {
-    fn model_id(&self) -> &str {
-        "bing-free"
-    }
-
-    fn prefers_paragraph_mode(&self) -> bool {
-        true
-    }
-
-    fn translate_sentence(&self, text: &str) -> Result<String> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Ok(String::new());
+        let arr = json
+            .as_array()
+            .ok_or_else(|| anyhow!("Unexpected Bing Translate JSON structure"))?;
+        if arr.len() != expected {
+            return Err(anyhow!(
+                "Bing Translate batch count mismatch ({} vs {expected})",
+                arr.len()
+            ));
         }
+        let mut out = Vec::with_capacity(expected);
+        for item in arr {
+            let text = item
+                .get("translations")
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get("text"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .ok_or_else(|| anyhow!("Unexpected Bing Translate JSON item structure"))?;
+            out.push(text);
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    fn parse_response(body: &str) -> Result<String> {
+        let mut items = Self::parse_batch_response(body, 1)?;
+        Ok(items.remove(0))
+    }
+
+    fn post_batch(&self, texts: &[&str]) -> Result<Vec<String>> {
         let _permit = self.gate.acquire()?;
         let url = format!(
             "https://api-edge.cognitive.microsofttranslator.com/translate?from={}&to={}&api-version=3.0",
             percent_encode(&self.src_lang),
             percent_encode(&self.dst_lang),
         );
-        let payload = serde_json::json!([{ "Text": trimmed }]);
+        let payload: Value = Value::Array(
+            texts
+                .iter()
+                .map(|t| serde_json::json!({ "Text": t.trim() }))
+                .collect(),
+        );
         let mut force_refresh = false;
         let mut last_err = None;
 
@@ -505,7 +562,7 @@ impl Translator for BingFreeTranslator {
             match res {
                 Ok(resp) => {
                     let body = read_response_bounded(resp, MAX_API_RESPONSE_BYTES)?;
-                    return Self::parse_response(&body);
+                    return Self::parse_batch_response(&body, texts.len());
                 }
                 Err(ureq::Error::Status(401, _)) => {
                     force_refresh = true;
@@ -528,6 +585,40 @@ impl Translator for BingFreeTranslator {
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow!("Bing Translate failed after retries")))
+    }
+}
+
+impl Translator for BingFreeTranslator {
+    fn model_id(&self) -> &str {
+        "bing-free"
+    }
+
+    fn prefers_paragraph_mode(&self) -> bool {
+        true
+    }
+
+    fn max_batch_items(&self) -> usize {
+        32
+    }
+
+    fn max_batch_chars(&self) -> usize {
+        8000
+    }
+
+    fn translate_sentence(&self, text: &str) -> Result<String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        let mut out = self.post_batch(&[trimmed])?;
+        Ok(out.remove(0))
+    }
+
+    fn translate_batch(&self, items: &[&str]) -> Result<Vec<String>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.post_batch(items)
     }
 }
 
@@ -790,6 +881,17 @@ mod tests {
         let sample = r#"[{"translations":[{"text":"Permintaan HTTP GLS0Q dikirim.","to":"id"}]}]"#;
         let parsed = BingFreeTranslator::parse_response(sample).unwrap();
         assert_eq!(parsed, "Permintaan HTTP GLS0Q dikirim.");
+    }
+
+    #[test]
+    fn bing_batch_parser_extracts_all_items_and_rejects_mismatch() {
+        let sample = r#"[
+            {"translations":[{"text":"Blok pertama.","to":"id"}]},
+            {"translations":[{"text":"Blok kedua ZXC0.","to":"id"}]}
+        ]"#;
+        let parsed = BingFreeTranslator::parse_batch_response(sample, 2).unwrap();
+        assert_eq!(parsed, vec!["Blok pertama.", "Blok kedua ZXC0."]);
+        assert!(BingFreeTranslator::parse_batch_response(sample, 3).is_err());
     }
 
     #[test]

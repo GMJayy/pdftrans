@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use flate2::read::GzDecoder;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -28,7 +29,7 @@ use crate::translate::cloud::{
 use crate::translate::llm::{GeminiLlmTranslator, OpenAiCompatTranslator};
 use crate::translate::mock::MockTranslator;
 use crate::translate::onnx::OnnxMarianTranslator;
-use crate::translate::{translate_with_cache, CompiledGlossary, Translator};
+use crate::translate::{translate_batch_with_cache, CompiledGlossary, Translator};
 
 #[derive(Parser)]
 #[command(
@@ -536,24 +537,100 @@ fn cmd_translate(
         })
         .collect();
 
+    // Deduplicate identical masked blocks before HTTP/engine dispatch while preserving page order
+    // so blocks on the same page stay grouped inside the same batch.
+    let mut unique_texts: Vec<String> = Vec::with_capacity(tasks.len());
+    let mut unique_groups: Vec<Vec<(usize, usize, Vec<String>)>> = Vec::with_capacity(tasks.len());
+    let mut seen_masked: HashMap<String, usize> = HashMap::with_capacity(tasks.len());
+    for (pi, bi, masked, placeholders) in tasks {
+        if let Some(&uidx) = seen_masked.get(&masked) {
+            unique_groups[uidx].push((pi, bi, placeholders));
+        } else {
+            let uidx = unique_texts.len();
+            seen_masked.insert(masked.clone(), uidx);
+            unique_texts.push(masked);
+            unique_groups.push(vec![(pi, bi, placeholders)]);
+        }
+    }
+    let dup_saved = translatable_blocks.saturating_sub(unique_texts.len());
+    if dup_saved > 0 {
+        println!(
+            "  Deduplicated {dup_saved} repeated block(s) ({} unique to translate).",
+            unique_texts.len()
+        );
+    }
+
+    // Partition unique blocks into engine-aware batches (respecting max_batch_items & max_batch_chars)
+    let max_items = translator.max_batch_items().max(1);
+    let max_chars = translator.max_batch_chars();
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    if max_items > 1 && max_chars > 0 {
+        let mut cur_batch: Vec<usize> = Vec::new();
+        let mut cur_chars = 0usize;
+        for (uidx, text) in unique_texts.iter().enumerate() {
+            let tlen = text.len();
+            if !cur_batch.is_empty()
+                && (cur_batch.len() >= max_items || cur_chars + tlen > max_chars)
+            {
+                batches.push(std::mem::take(&mut cur_batch));
+                cur_chars = 0;
+            }
+            cur_batch.push(uidx);
+            cur_chars += tlen;
+        }
+        if !cur_batch.is_empty() {
+            batches.push(cur_batch);
+        }
+    } else {
+        batches.extend((0..unique_texts.len()).map(|uidx| vec![uidx]));
+    }
+
     let run_tasks = || -> Vec<Result<(usize, usize, String)>> {
-        tasks
+        batches
             .par_iter()
-            .map(|(pi, bi, masked, placeholders)| {
+            .flat_map(|batch_indices| {
+                let total_blocks: usize = batch_indices
+                    .iter()
+                    .map(|&uidx| unique_groups[uidx].len())
+                    .sum();
                 if signal::is_cancelled() {
-                    return Err(anyhow!(signal::CancelledError));
+                    return (0..total_blocks)
+                        .map(|_| Err(anyhow!(signal::CancelledError)))
+                        .collect::<Vec<_>>();
                 }
-                let raw_translated = translate_with_cache(
+                let batch_refs: Vec<&str> = batch_indices
+                    .iter()
+                    .map(|&uidx| unique_texts[uidx].as_str())
+                    .collect();
+                let batch_results = translate_batch_with_cache(
                     translator.as_ref(),
                     cache.as_ref(),
                     &cfg.source_lang,
                     &cfg.target_lang,
                     &compiled_glossary,
-                    masked,
-                )?;
-                let unmasked = unmask_text(&raw_translated, placeholders);
-                pb.inc(1);
-                Ok((*pi, *bi, unmasked))
+                    &batch_refs,
+                );
+                let mut out = Vec::with_capacity(total_blocks);
+                for (&uidx, res) in batch_indices.iter().zip(batch_results.into_iter()) {
+                    let group = &unique_groups[uidx];
+                    match res {
+                        Ok(raw_translated) => {
+                            for (pi, bi, placeholders) in group {
+                                let unmasked = unmask_text(&raw_translated, placeholders);
+                                pb.inc(1);
+                                out.push(Ok((*pi, *bi, unmasked)));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            for _ in group {
+                                pb.inc(1);
+                                out.push(Err(anyhow!("{msg}")));
+                            }
+                        }
+                    }
+                }
+                out
             })
             .collect()
     };

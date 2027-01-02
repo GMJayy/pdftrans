@@ -97,6 +97,48 @@ impl TranslationCache {
         Ok(())
     }
 
+    /// Inserts multiple translation rows in a single SQLite transaction to reduce lock contention
+    /// and fsync overhead when cloud/LLM batching completes multiple blocks at once.
+    pub fn put_batch(
+        &self,
+        entries: &[(&str, &str, &str, &str, &str, &str)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let keyed: Vec<(String, &str, &str, &str, &str, &str)> = entries
+            .iter()
+            .map(|&(model, src_lang, dst_lang, glossary_sig, source_text, translated_text)| {
+                let k = Self::key(model, src_lang, dst_lang, glossary_sig, source_text);
+                (k, model, src_lang, dst_lang, source_text, translated_text)
+            })
+            .collect();
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("Translation cache mutex poisoned"))?;
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO translations (hash, model, src_lang, dst_lang, source_text, translated_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (k, model, src_lang, dst_lang, source_text, translated_text) in &keyed {
+                stmt.execute(params![
+                    k,
+                    model,
+                    src_lang,
+                    dst_lang,
+                    source_text,
+                    translated_text
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn count(&self) -> Result<i64> {
         let conn = self
             .conn
@@ -144,6 +186,30 @@ mod tests {
         assert_eq!(cache.count().unwrap(), 1);
         cache.clear().unwrap();
         assert_eq!(cache.count().unwrap(), 0);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn put_batch_inserts_atomically() {
+        let tmp = PathBuf::from(format!(
+            "/tmp/pdftrans_test_cache_batch_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let cache = TranslationCache::open(&tmp).unwrap();
+
+        let rows = [
+            ("google-free", "en", "id", "sig1", "First block", "Blok pertama"),
+            ("google-free", "en", "id", "sig1", "Second block", "Blok kedua"),
+            ("google-free", "en", "id", "sig1", "Third block", "Blok ketiga"),
+        ];
+        cache.put_batch(&rows).unwrap();
+        assert_eq!(cache.count().unwrap(), 3);
+        assert_eq!(
+            cache.get("google-free", "en", "id", "sig1", "Second block").unwrap(),
+            Some("Blok kedua".to_string())
+        );
+
         let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -5,8 +5,9 @@ pub mod onnx;
 
 use crate::cache::TranslationCache;
 use crate::config::Glossary;
+use crate::signal::check_cancelled;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use regex::{Captures, Regex};
 use std::sync::OnceLock;
 
@@ -16,6 +17,24 @@ pub trait Translator: Send + Sync {
     /// Cloud NMT and LLM engines translate full paragraphs more accurately and with fewer HTTP calls.
     fn prefers_paragraph_mode(&self) -> bool {
         false
+    }
+    /// Maximum number of blocks this engine can translate in a single batched call.
+    fn max_batch_items(&self) -> usize {
+        1
+    }
+    /// Approximate character budget per batched request (0 disables multi-block batching).
+    fn max_batch_chars(&self) -> usize {
+        0
+    }
+    /// Translates multiple independent blocks in a single call.
+    /// Engines that do not override this fall back sequentially to `translate_sentence`.
+    fn translate_batch(&self, items: &[&str]) -> Result<Vec<String>> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            check_cancelled()?;
+            out.push(self.translate_sentence(item)?);
+        }
+        Ok(out)
     }
 }
 
@@ -253,28 +272,18 @@ fn split_leading_bullet(s: &str) -> (&str, &str) {
     ("", s)
 }
 
-pub fn translate_with_cache(
-    translator: &dyn Translator,
-    cache: Option<&TranslationCache>,
-    src_lang: &str,
-    dst_lang: &str,
-    glossary: &CompiledGlossary,
-    text: &str,
-) -> Result<String> {
-    // Normalize FIRST so cache lookup and cache insertion always hash the exact same string.
-    let clean_text = normalize_input_text(text);
-    let norm = clean_text.as_str();
+struct PreparedBlock {
+    norm: String,
+    bullet_prefix: String,
+    is_all_caps: bool,
+    glossary_tokens: Vec<String>,
+    prepped: String,
+}
 
-    let model = translator.model_id();
-    let gsig = glossary.signature();
-    if let Some(c) = cache {
-        if let Ok(Some(hit)) = c.get(model, src_lang, dst_lang, gsig, norm) {
-            return Ok(hit);
-        }
-    }
-
+fn prepare_block_from_norm(norm: String, glossary: &CompiledGlossary) -> PreparedBlock {
     // Strip leading bullet marker before NMT so engines never drop or corrupt it
-    let (bullet_prefix, body_norm) = split_leading_bullet(norm);
+    let (bullet_prefix, body_norm) = split_leading_bullet(&norm);
+    let bullet_prefix = bullet_prefix.to_string();
 
     // Detect ALL-CAPS headings before glossary masking (ignoring ZXC placeholders),
     // then mask glossary terms on the original casing so exact-case acronyms (HTTP, GET, XSS)
@@ -287,32 +296,175 @@ pub fn translate_with_cache(
         masked_raw
     };
 
-    let sentences = if translator.prefers_paragraph_mode() && prepped.len() <= 2400 {
-        vec![prepped]
+    PreparedBlock {
+        norm,
+        bullet_prefix,
+        is_all_caps,
+        glossary_tokens,
+        prepped,
+    }
+}
+
+fn finalize_block(raw_translated: &str, prep: &PreparedBlock) -> String {
+    let mut joined = raw_translated.trim().to_string();
+    if prep.is_all_caps {
+        joined = joined.to_uppercase();
+    }
+    let mut restored = unmask_glossary_terms(&joined, &prep.glossary_tokens);
+    if !prep.bullet_prefix.is_empty() {
+        restored = format!("{}{restored}", prep.bullet_prefix);
+    }
+    restored
+}
+
+fn translate_prepared_single(translator: &dyn Translator, prep: &PreparedBlock) -> Result<String> {
+    let sentences = if translator.prefers_paragraph_mode() && prep.prepped.len() <= 2400 {
+        vec![prep.prepped.clone()]
     } else {
-        split_sentences(&prepped)
+        split_sentences(&prep.prepped)
     };
     let mut translated_parts = Vec::with_capacity(sentences.len());
 
     for sent in sentences {
+        check_cancelled()?;
         let out = translator.translate_sentence(&sent)?;
         translated_parts.push(out.trim().to_string());
     }
 
-    let mut joined = translated_parts.join(" ");
-    if is_all_caps {
-        joined = joined.to_uppercase();
-    }
-    let mut restored = unmask_glossary_terms(&joined, &glossary_tokens);
-    if !bullet_prefix.is_empty() {
-        restored = format!("{bullet_prefix}{restored}");
+    Ok(finalize_block(&translated_parts.join(" "), prep))
+}
+
+pub fn translate_with_cache(
+    translator: &dyn Translator,
+    cache: Option<&TranslationCache>,
+    src_lang: &str,
+    dst_lang: &str,
+    glossary: &CompiledGlossary,
+    text: &str,
+) -> Result<String> {
+    // Normalize FIRST so cache lookup and cache insertion always hash the exact same string.
+    let clean_text = normalize_input_text(text);
+    let model = translator.model_id();
+    let gsig = glossary.signature();
+    if let Some(c) = cache {
+        if let Ok(Some(hit)) = c.get(model, src_lang, dst_lang, gsig, &clean_text) {
+            return Ok(hit);
+        }
     }
 
+    let prep = prepare_block_from_norm(clean_text, glossary);
+    let restored = translate_prepared_single(translator, &prep)?;
+
     if let Some(c) = cache {
-        let _ = c.put(model, src_lang, dst_lang, gsig, norm, &restored);
+        let _ = c.put(model, src_lang, dst_lang, gsig, &prep.norm, &restored);
     }
 
     Ok(restored)
+}
+
+/// Translates a batch of blocks with SQLite cache lookup, batched engine dispatch for eligible
+/// misses, automatic per-item fallback on batch errors/mismatches, and a single transactional
+/// `put_batch` write back to SQLite.
+pub fn translate_batch_with_cache(
+    translator: &dyn Translator,
+    cache: Option<&TranslationCache>,
+    src_lang: &str,
+    dst_lang: &str,
+    glossary: &CompiledGlossary,
+    texts: &[&str],
+) -> Vec<Result<String>> {
+    if texts.is_empty() {
+        return Vec::new();
+    }
+    if texts.len() == 1 || translator.max_batch_items() <= 1 {
+        return texts
+            .iter()
+            .map(|t| translate_with_cache(translator, cache, src_lang, dst_lang, glossary, t))
+            .collect();
+    }
+
+    let model = translator.model_id();
+    let gsig = glossary.signature();
+    let mut results: Vec<Option<Result<String>>> = (0..texts.len()).map(|_| None).collect();
+    let mut batchable: Vec<(usize, PreparedBlock)> = Vec::new();
+    let mut oversized: Vec<(usize, PreparedBlock)> = Vec::new();
+
+    for (idx, text) in texts.iter().enumerate() {
+        let clean_text = normalize_input_text(text);
+        if let Some(c) = cache {
+            if let Ok(Some(hit)) = c.get(model, src_lang, dst_lang, gsig, &clean_text) {
+                results[idx] = Some(Ok(hit));
+                continue;
+            }
+        }
+        let prep = prepare_block_from_norm(clean_text, glossary);
+        if translator.prefers_paragraph_mode() && prep.prepped.len() <= 2400 {
+            batchable.push((idx, prep));
+        } else {
+            oversized.push((idx, prep));
+        }
+    }
+
+    let mut to_cache: Vec<(String, String)> = Vec::new();
+
+    if batchable.len() == 1 {
+        let (idx, prep) = batchable.remove(0);
+        match translate_prepared_single(translator, &prep) {
+            Ok(restored) => {
+                to_cache.push((prep.norm, restored.clone()));
+                results[idx] = Some(Ok(restored));
+            }
+            Err(e) => results[idx] = Some(Err(e)),
+        }
+    } else if batchable.len() > 1 {
+        let batch_inputs: Vec<&str> = batchable.iter().map(|(_, p)| p.prepped.as_str()).collect();
+        match translator.translate_batch(&batch_inputs) {
+            Ok(outputs) if outputs.len() == batchable.len() => {
+                for ((idx, prep), raw_out) in batchable.into_iter().zip(outputs.into_iter()) {
+                    let restored = finalize_block(&raw_out, &prep);
+                    to_cache.push((prep.norm, restored.clone()));
+                    results[idx] = Some(Ok(restored));
+                }
+            }
+            _ => {
+                // Automatic per-item fallback if batch request fails or returns mismatched count
+                for (idx, prep) in batchable {
+                    match translate_prepared_single(translator, &prep) {
+                        Ok(restored) => {
+                            to_cache.push((prep.norm, restored.clone()));
+                            results[idx] = Some(Ok(restored));
+                        }
+                        Err(e) => results[idx] = Some(Err(e)),
+                    }
+                }
+            }
+        }
+    }
+
+    for (idx, prep) in oversized {
+        match translate_prepared_single(translator, &prep) {
+            Ok(restored) => {
+                to_cache.push((prep.norm, restored.clone()));
+                results[idx] = Some(Ok(restored));
+            }
+            Err(e) => results[idx] = Some(Err(e)),
+        }
+    }
+
+    if let Some(c) = cache {
+        if !to_cache.is_empty() {
+            let rows: Vec<(&str, &str, &str, &str, &str, &str)> = to_cache
+                .iter()
+                .map(|(src, dst)| (model, src_lang, dst_lang, gsig, src.as_str(), dst.as_str()))
+                .collect();
+            let _ = c.put_batch(&rows);
+        }
+    }
+
+    results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(anyhow!("Missing batch translation result"))))
+        .collect()
 }
 
 pub fn unmask_glossary_terms(text: &str, tokens: &[String]) -> String {
@@ -338,6 +490,49 @@ mod tests {
     use super::*;
     use crate::translate::mock::MockTranslator;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBatchTranslator {
+        batch_calls: AtomicUsize,
+        single_calls: AtomicUsize,
+        fail_batch: bool,
+    }
+
+    impl CountingBatchTranslator {
+        fn new(fail_batch: bool) -> Self {
+            Self {
+                batch_calls: AtomicUsize::new(0),
+                single_calls: AtomicUsize::new(0),
+                fail_batch,
+            }
+        }
+    }
+
+    impl Translator for CountingBatchTranslator {
+        fn model_id(&self) -> &str {
+            "counting-batch-mock"
+        }
+        fn prefers_paragraph_mode(&self) -> bool {
+            true
+        }
+        fn max_batch_items(&self) -> usize {
+            8
+        }
+        fn max_batch_chars(&self) -> usize {
+            4000
+        }
+        fn translate_sentence(&self, text: &str) -> Result<String> {
+            self.single_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("[S] {text}"))
+        }
+        fn translate_batch(&self, items: &[&str]) -> Result<Vec<String>> {
+            self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_batch {
+                return Err(anyhow!("simulated batch failure"));
+            }
+            Ok(items.iter().map(|t| format!("[B] {t}")).collect())
+        }
+    }
 
     #[test]
     fn exact_case_acronyms_do_not_mask_common_words() {
@@ -410,5 +605,47 @@ mod tests {
         assert_eq!(t1, t2);
         assert_eq!(cache.count().unwrap(), 1);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn batch_translate_uses_single_call_and_caches_atomically() {
+        let tmp = PathBuf::from(format!(
+            "/tmp/pdftrans_test_batch_mod_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let cache = TranslationCache::open(&tmp).unwrap();
+        let cg = CompiledGlossary::compile(&Glossary::default());
+        let tr = CountingBatchTranslator::new(false);
+
+        let inputs = ["• First HTTP item.", "Second server item.", "OVERVIEW TITLE"];
+        let out = translate_batch_with_cache(&tr, Some(&cache), "en", "id", &cg, &inputs);
+        assert_eq!(tr.batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tr.single_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(out[0].as_ref().unwrap(), "• [B] First HTTP item.");
+        assert_eq!(out[1].as_ref().unwrap(), "[B] Second server item.");
+        assert_eq!(out[2].as_ref().unwrap(), "[B] OVERVIEW TITLE");
+        assert_eq!(cache.count().unwrap(), 3);
+
+        // Second call must be 100% cache hit
+        let out2 = translate_batch_with_cache(&tr, Some(&cache), "en", "id", &cg, &inputs);
+        assert_eq!(tr.batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tr.single_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(out2[0].as_ref().unwrap(), out[0].as_ref().unwrap());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn batch_translate_falls_back_per_item_on_batch_error() {
+        let cg = CompiledGlossary::compile(&Glossary::default());
+        let tr = CountingBatchTranslator::new(true);
+
+        let inputs = ["Alpha block.", "Beta block."];
+        let out = translate_batch_with_cache(&tr, None, "en", "id", &cg, &inputs);
+        assert_eq!(tr.batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tr.single_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(out[0].as_ref().unwrap(), "[S] Alpha block.");
+        assert_eq!(out[1].as_ref().unwrap(), "[S] Beta block.");
     }
 }
